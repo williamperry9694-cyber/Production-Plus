@@ -11,6 +11,8 @@ Production Plus replaces the production window (same hotkey, same button) with a
 
 **[▶ Watch the 6-minute demo (MP4)](media/demo.mp4)**
 
+**New in 0.2.4:** Capacity and Net flow columns in the Table view: see what your machines *could* make, and whether a deficit is a real shortage or just a buffer draining.
+
 ---
 
 ## Features
@@ -41,9 +43,18 @@ Switch between exact rates and percentages with one click. In percent mode, prod
 ![Select and pin](media/05-select-and-pin.gif)
 
 ### Table view
-One row per item: produced, consumed, net, net % and a deficit/surplus meter. Click any column header to sort, and click again to reverse.
+One row per item: produced, consumed, net, average (1h), net %, capacity, net flow and a deficit/surplus meter. Click any column header to sort, and click again to reverse.
+- **Average (1h)**: net per minute averaged over the last hour, whatever time scale you pick. Steadier than Net, so it shows how much surplus you can reliably take.
 
 ![Table view](media/06-table-sort.gif)
+
+### Capacity and Net flow
+- **Capacity**: what your assemblers and furnaces could make per minute if they all ran, with modules, beacons and productivity included. Hover a value to see how many machines make it and how many are running right now.
+- **Net flow**: capacity minus consumption, which is what Net would be with every machine running. If an item is red in Net only because a buffer is draining, Net flow shows green, so you know the setup can keep up. If Net flow is red too, you need more machines.
+
+Machines are only scanned while the Table view is open, a few at a time in the background, and the result is cached for 5 minutes.
+
+![Capacity and Net flow](media/15-capacity-netflow.gif)
 
 ### Lock and flip
 - **Lock** freezes the row order. Values keep updating, but rows stop jumping around.
@@ -74,7 +85,10 @@ Exports the current view to `script-output/production-plus/` for spreadsheets.
 ![CSV](media/11-csv.gif)
 
 ### Pollution tab
-**Emitted**, **Absorbed** and **Net** panels show which buildings put out pollution and what soaks it up: ground, trees and spawners. The Net panel adds a summary with the totals and the amount currently on the surface. Spores on Gleba are shown the same way. Search, pins, click-to-graph, lock and flip all work here too.
+**Emitted**, **Absorbed** and **Net** panels show which buildings put out pollution and what soaks it up: ground, trees and spawners. Spores on Gleba are shown the same way.
+- The **Net graph** shows the whole surface's balance: total emitted (red), total absorbed (green), and a dashed trend of the pollution on the surface on its own scale. It fills in from when you open the tab.
+- In the Net list, emitters are red and absorbers green. The summary shows the totals and the amount currently on the surface, and Net turns green when the cloud is shrinking.
+- Search, pins, click-to-graph, lock and flip all work here too.
 
 ![Pollution tab](media/12-pollution.gif)
 
@@ -111,3 +125,7 @@ Performance came first in every decision. The window only does work while it's o
 - Factorio 2.1. Works with Space Age, Quality and overhaul mods (Angel's, Bob's and others).
 - Safe to add to an existing save, and safe to remove.
 - Multiplayer-safe: all state is per player.
+
+---
+
+More on [GitHub](https://github.com/williamperry9694-cyber/Production-Plus)

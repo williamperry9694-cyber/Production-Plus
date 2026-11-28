@@ -1,4 +1,22 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.2.4
+Date: 2026-11-28
+  Features:
+    - Table view: "Capacity" column, showing what your assemblers and furnaces could make per minute if they all ran (modules, beacons and productivity included), with the machine count and how many are running in its tooltip.
+    - Table view: "Net flow" column, showing capacity minus consumption, which is what Net would be with every machine running. A deficit caused only by a buffer draining shows green here.
+    - Machines are scanned gradually in the background only while the Table view is open, and the result is cached for 5 minutes.
+---------------------------------------------------------------------------------------------------
+Version: 0.2.3
+Date: 2026-11-25
+  Changes:
+    - Pollution tab: the Net graph now shows the whole surface's balance instead of one line per source: total pollution emitted (red, pollution icon), total absorbed (green, tree icon), and a dashed trend of the pollution on the surface on its own scale. It fills in from when the tab is opened.
+    - Pollution tab: in the Net panel, emitters are now shown in red and absorbers in green, and the summary's Net turns green when the cloud is shrinking.
+---------------------------------------------------------------------------------------------------
+Version: 0.2.2
+Date: 2026-11-20
+  Features:
+    - Table view: new "Average (1h)" column between Net and Net %, showing net per minute averaged over the last hour whatever time scale is selected. Steadier than Net, so it shows how much surplus you can reliably take. Sortable, and included in CSV exports.
+---------------------------------------------------------------------------------------------------
 Version: 0.2.1
 Date: 2026-11-20
   Features:

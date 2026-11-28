@@ -38,6 +38,7 @@ local TABS = {
 local KIND = {}
 local PL = {}   -- Pollution tab (filled in further down)
 local EV = {}   -- Evolution tab (filled in further down)
+local CAP = {}  -- Capacity scan for the Table view (filled in further down)
 
 function KIND.proto(kind, name)
   if kind == "items" then return prototypes.item[name] end
@@ -348,6 +349,14 @@ end
 
 local function row_key(name, quality) return name .. "|" .. (quality or "*") end
 
+-- Table view's "Average (1h)": net per minute over the last hour, whatever scale is shown.
+function KIND.avg(stats, id)
+  local sc = SCALE_BY_KEY.one_hour
+  local a = 0
+  for _, s in ipairs(stats) do a = a + read_count(s, id, "input", sc) - read_count(s, id, "output", sc) end
+  return a / 60
+end
+
 -- Raw rows: one per (name, quality). Counts over the window + rates per minute.
 local function collect(player, st, stats)
   local scale = SCALE_BY_KEY[st.scale]
@@ -384,11 +393,15 @@ local function collect(player, st, stats)
   end
 
   local out = {}
+  local want_avg = st.view == "table" and (st.kind == "items" or st.kind == "fluids")
   for _, row in ipairs(order) do
     if row.pn > EPS or row.cn > EPS then
       row.p, row.c = row.pn / minutes, row.cn / minutes
       row.net, row.nn = row.p - row.c, row.pn - row.cn
       row.key = row_key(row.name, row.quality)
+      if want_avg then
+        row.avg = KIND.avg(stats, row.quality and { name = row.name, quality = row.quality } or row.name)
+      end
       out[#out + 1] = row
     end
   end
@@ -404,11 +417,12 @@ local function apply_quality(rows, qsel, kind)
     for _, r in ipairs(rows) do
       local m = by[r.name]
       if not m then
-        m = { name = r.name, quality = nil, merged = true, pn = 0, cn = 0, p = 0, c = 0 }
+        m = { name = r.name, quality = nil, merged = true, pn = 0, cn = 0, p = 0, c = 0, avg = 0 }
         by[r.name] = m
         out[#out + 1] = m
       end
       m.pn, m.cn, m.p, m.c = m.pn + r.pn, m.cn + r.cn, m.p + r.p, m.c + r.c
+      m.avg = m.avg + (r.avg or 0)
     end
     for _, m in ipairs(out) do
       m.net, m.nn = m.p - m.c, m.pn - m.cn
@@ -441,12 +455,12 @@ local function zero_row(key, kind)
   local name, q = key:match("^(.*)|([^|]*)$")
   return {
     name = name, quality = (q ~= "*") and q or nil, merged = (q == "*" and kind == "items"),
-    key = key, pn = 0, cn = 0, p = 0, c = 0, net = 0, nn = 0,
+    key = key, pn = 0, cn = 0, p = 0, c = 0, net = 0, nn = 0, avg = 0,
   }
 end
 
 -- Re-read the window counts for a set of raw keys (hot rows).
-local function reread(st, stats, set)
+local function reread(st, stats, set, avgset)
   local scale = SCALE_BY_KEY[st.scale]
   local minutes = scale_minutes(scale)
   for key in pairs(set) do
@@ -461,6 +475,7 @@ local function reread(st, stats, set)
       r.pn, r.cn = pn, cn
       r.p, r.c = pn / minutes, cn / minutes
       r.net, r.nn = r.p - r.c, pn - cn
+      if avgset and avgset[key] then r.avg = KIND.avg(stats, id) end
     end
   end
 end
@@ -500,6 +515,12 @@ local function table_sorter(st)
     elseif ts.col == "p" then return r.p
     elseif ts.col == "c" then return r.c
     elseif ts.col == "pct" then return r.p > EPS and r.net / r.p or -1e18
+    elseif ts.col == "avg" then return r.avg or 0
+    elseif ts.col == "cap" or ts.col == "flow" then
+      local pl = st.pidx and game.get_player(st.pidx)
+      local cap = pl and CAP.lookup(pl, st, r)
+      if not cap then return ts.asc and 1e18 or -1e18 end
+      return ts.col == "cap" and cap.cap or cap.cap - r.c
     else return r.net end
   end
   return function(a, b)
@@ -858,7 +879,7 @@ local function read_buffer(st, stats, desc, n)
   if desc.custom then
     -- sampled by the mod (no history in the game's statistics for this)
     if b.head ~= n then
-      b.data[n] = power_sample(st, desc)
+      if desc.pl then b.data[n] = PL.sample(st, desc) else b.data[n] = power_sample(st, desc) end
       if b.head then
         for m = b.head - SAMPLES - SMOOTH - GROUP - 2, n - SAMPLES - SMOOTH - GROUP - 1 do b.data[m] = nil end
       end
@@ -957,7 +978,9 @@ end
 
 -- Line style: normal, highlighted (hovered) or dimmed (something else hovered).
 local function seg_style(g, si)
-  local base = LINE_COLORS[si]
+  local d0 = g.descs[si]
+  local base = (d0 and d0.color) or LINE_COLORS[si]
+  if d0 and d0.pl then return base, d0.own and 1 or 1.5 end   -- totals: not tied to row hover
   local hk = g.hover
   if not hk then return base, 1 end
   local desc = g.descs[si]
@@ -980,8 +1003,10 @@ local function create_icons(st, g, surface, players)
   local scale = ICN.PX / 32   -- icons render one tile (32 px) per scale unit
   for si, desc in ipairs(g.descs) do
     local objs = {}
-    objs.lead = rendering.draw_line { color = LINE_COLORS[si], width = 1, from = { 0, 0 }, to = { 0, 0 }, surface = surface, players = players }
-    objs.spr = rendering.draw_sprite { sprite = icon_sprite(st, desc), target = { 0, 0 }, x_scale = scale, y_scale = scale, surface = surface, players = players }
+    objs.lead = rendering.draw_line { color = desc.color or LINE_COLORS[si], width = 1, from = { 0, 0 }, to = { 0, 0 }, surface = surface, players = players }
+    local sc = scale * (desc.icon_scale or 1)
+    objs.spr = rendering.draw_sprite { sprite = icon_sprite(st, desc), target = { 0, 0 }, x_scale = sc, y_scale = sc,
+      tint = desc.icon_tint, surface = surface, players = players }
     if desc.quality and desc.quality ~= "normal" and helpers.is_valid_sprite_path("quality/" .. desc.quality) then
       objs.q = rendering.draw_sprite { sprite = "quality/" .. desc.quality, target = { 0, 0 }, x_scale = scale * 0.5, y_scale = scale * 0.5, surface = surface, players = players }
     end
@@ -1055,12 +1080,19 @@ local function draw_segment(g, o, si, q, surface, players)
   local a, b = vals[q - 1], vals[q]
   if not (a and b) then return end
   local color, width = seg_style(g, si)
-  g.segs[si][q] = rendering.draw_line {
+  local args = {
     color = color, width = width,
     from = { world_x(g, o, q - 1), o.y + ypx(g, a) * PX },
     to = { world_x(g, o, q), o.y + ypx(g, b) * PX },
     surface = surface, players = players,
   }
+  if g.descs[si] and g.descs[si].dash then
+    args.dash_length, args.gap_length, args.dash_offset = 3, 3, (q % 2) * 3
+    local ok, obj = pcall(rendering.draw_line, args)
+    if ok then g.segs[si][q] = obj return end
+    args.dash_length, args.gap_length, args.dash_offset = nil, nil, nil
+  end
+  g.segs[si][q] = rendering.draw_line(args)
 end
 
 -- Point q uses the newest sample in its group, capped at the current sample n.
@@ -1071,18 +1103,20 @@ local function compute_vals(st, g, from_q, to_q, n)
     local b = bufs[desc.bkey]
     g.vals[si] = g.vals[si] or {}
     if b then
+      local k = desc.own and (g.own_k or 1) or 1
       for q = from_q, to_q do
-        g.vals[si][q] = sample_value(b, math.min(q * GROUP + GROUP - 1, n), g.panel, mps, desc)
+        local v = sample_value(b, math.min(q * GROUP + GROUP - 1, n), g.panel, mps, desc)
+        g.vals[si][q] = v and v * k
       end
     end
   end
 end
 
-local function window_max(g, qh)
+local function window_max(g, qh, own)
   local max = 0
-  for si in ipairs(g.descs) do
+  for si, desc in ipairs(g.descs) do
     local vals = g.vals[si]
-    if vals then
+    if vals and (desc.own or false) == (own or false) then
       for q = qh - POINTS + 1, qh do
         local v = vals[q]
         if v then
@@ -1113,6 +1147,18 @@ local function full_draw(player, st, slot, g, n)
   local step = nice_step(raw * 1.25 / (g.signed and steps / 2 or steps))
   local count = math.max(1, math.ceil(raw * 1.25 / step))
   g.ymax = step * count
+  -- a line on its own scale (no axis): fit its window to 80% of the height
+  local own = window_max(g, qh, true)
+  if own > 0 then
+    local k = g.ymax * 0.8 / (own / (g.own_k or 1))
+    for si, desc in ipairs(g.descs) do
+      if desc.own and g.vals[si] then
+        local r = k / (g.own_k or 1)
+        for q, v in pairs(g.vals[si]) do g.vals[si][q] = v * r end
+      end
+    end
+    g.own_k = k
+  end
 
   local x0, x1 = M_LEFT, g.w - M_RIGHT
   local y0, y1 = M_TOP, GRAPH_H - M_BOTTOM
@@ -1181,12 +1227,13 @@ local function incremental_draw(player, st, slot, g, n)
 
   -- growth: only the new values can push past the axis; shrink: full scan every 15th update
   local grew = false
-  for si in ipairs(g.descs) do
+  for si, desc in ipairs(g.descs) do
     local vals = g.vals[si]
     if vals then
+      local lim = desc.own and g.ymax * 0.98 or g.ymax
       for q = start, qh do
         local v = vals[q]
-        if v and math.abs(v) > g.ymax then grew = true end
+        if v and math.abs(v) > lim then grew = true end
       end
     end
   end
@@ -1320,6 +1367,7 @@ end
 local function set_series(st, slot, panel, rows_graphed)
   local g = st.graphs[slot]
   if not g then return end
+  if st.kind == "pollution" and panel == "net" then return PL.descs(st, g) end
   local descs, parts = {}, {}
   for i, r in ipairs(rows_graphed) do
     local bkey = r.merged and (r.name .. "|merged") or r.key
@@ -1575,6 +1623,7 @@ local function fill_cell(sh, st, r, panel, max, color_by_key, totals, hl)
     set_font(sh, "fc", l, CLR.SELECTED_TEXT, -1)
   elseif panel == "net" then
     local nci = color_index(r)
+    if st.kind == "pollution" and nci > 0 then nci = 3 - nci end   -- emitting is bad, absorbing is good
     set_font(sh, "fc", l, CLR.NET_COLORS[nci], nci)
   else
     set_font(sh, "fc", l, CLR.WHITE, 3)
@@ -1591,7 +1640,7 @@ TG.SCROLLBAR_W = 12
 TG.ROW_LEFT_PAD, TG.ROW_RIGHT_PAD = 4, 14
 -- table content width = pane width - pane padding (2 x 4) - scrollbar
 TG.ROW_INNER_W = TG.TABLE_W - 8 - TG.SCROLLBAR_W - TG.ROW_LEFT_PAD - TG.ROW_RIGHT_PAD
-TG.COL_ITEM = TG.ROW_INNER_W - (TG.COL_NUM * 3 + TG.COL_PCT + TG.COL_BAR) - 5 * TG.COL_GAP
+TG.COL_ITEM = TG.ROW_INNER_W - (TG.COL_NUM * 6 + TG.COL_PCT + TG.COL_BAR) - 8 * TG.COL_GAP
 TG.BAR_HALF = TG.COL_BAR / 2
 TG.METER_ROOM = TG.BAR_HALF - 1   -- each side of the 2 px divider
 -- table content width = pane width - pane padding (2 x 4) - scrollbar
@@ -1624,7 +1673,9 @@ local function new_table_row(t)
     l.style.horizontal_align = "right"
     return l
   end
-  local l1, l2, l3, l4 = num(TG.COL_NUM), num(TG.COL_NUM), num(TG.COL_NUM), num(TG.COL_PCT)
+  local l1, l2, l3 = num(TG.COL_NUM), num(TG.COL_NUM), num(TG.COL_NUM)
+  local la, lc, lf = num(TG.COL_NUM), num(TG.COL_NUM), num(TG.COL_NUM)
+  local l4 = num(TG.COL_PCT)
   -- meter: [track-left][red][divider][green][track-right], all 13 px tall, centred together
   local meter = row.add { type = "flow", direction = "horizontal" }
   meter.style.width = TG.COL_BAR
@@ -1639,11 +1690,11 @@ local function new_table_row(t)
   green.visible = false
   local tr = meter.add { type = "frame", style = "pp_track_right" }
   tr.style.width = TG.METER_ROOM
-  return { el = box, base = "pp_row", b = b, sw = sw, name = name, l1 = l1, l2 = l2, l3 = l3, l4 = l4,
+  return { el = box, base = "pp_row", b = b, sw = sw, name = name, l1 = l1, l2 = l2, l3 = l3, l4 = l4, la = la, lc = lc, lf = lf,
     tl = tl, tr = tr, red = red, green = green }
 end
 
-local function fill_table_row(sh, st, r, max, color_by_key, totals, hl)
+local function fill_table_row(sh, st, r, max, color_by_key, totals, hl, player)
   local changed = sh.key ~= r.key
   set_identity(sh, sh.b, st, r, "net")
   local sel = hl[r.key] == true
@@ -1681,11 +1732,41 @@ local function fill_table_row(sh, st, r, max, color_by_key, totals, hl)
   end
   set_caption(sh, "c3", sh.l3, fmt_net(r.net))
   set_caption(sh, "c4", sh.l4, fmt_net_percent(r))
+  local avg = r.avg or 0
+  set_caption(sh, "ca", sh.la, fmt_net(avg))
   if sel then
     set_font(sh, "fc", sh.l3, CLR.SELECTED_TEXT, -1)
+    set_font(sh, "fa", sh.la, CLR.SELECTED_TEXT, -1)
   else
     local nci = color_index(r)
     set_font(sh, "fc", sh.l3, CLR.NET_COLORS[nci], nci)
+    local aci = math.abs(avg) < 0.05 and 0 or (avg < 0 and 1 or 2)
+    set_font(sh, "fa", sh.la, CLR.NET_COLORS[aci], aci)
+  end
+  -- capacity and net flow (what net would be with every machine running)
+  player = player or (st.pidx and game.get_player(st.pidx))
+  local cap = player and CAP.lookup(player, st, r)
+  local ctext, ftext, ctip, fci
+  if cap == nil then
+    ctext, ftext, ctip, fci = "…", "…", { "production-plus.capacity-scanning" }, 0
+  elseif cap == false then
+    ctext, ftext, ctip, fci = "—", "—", { "production-plus.capacity-none" }, 0
+  else
+    local flow = cap.cap - r.c
+    ctext, ftext = fmt_amount(cap.cap), fmt_net(flow)
+    ctip = { "production-plus.capacity-cell", fmt_amount(cap.cap), cap.n, cap.run }
+    fci = math.abs(flow) < 0.05 and 0 or (flow < 0 and 1 or 2)
+  end
+  set_caption(sh, "cc", sh.lc, ctext)
+  set_caption(sh, "cf", sh.lf, ftext)
+  local tkey = cap and (cap.n .. "/" .. cap.run) or tostring(cap)
+  if sh.ct ~= tkey then sh.ct = tkey; sh.lc.tooltip = ctip; sh.lf.tooltip = ctip end
+  if sel then
+    set_font(sh, "fcc", sh.lc, CLR.SELECTED_TEXT, -1)
+    set_font(sh, "ff", sh.lf, CLR.SELECTED_TEXT, -1)
+  else
+    set_font(sh, "fcc", sh.lc, CLR.WHITE, 3)
+    set_font(sh, "ff", sh.lf, CLR.NET_COLORS[fci], fci)
   end
 
   -- deficit (left, red) | surplus (right, green), growing out of the divider
@@ -1741,6 +1822,9 @@ local TABLE_COLS = {
   { col = "p", key = "produced", width = TG.COL_NUM },
   { col = "c", key = "consumed", width = TG.COL_NUM },
   { col = "net", key = "net", width = TG.COL_NUM },
+  { col = "avg", key = "average", width = TG.COL_NUM },
+  { col = "cap", key = "capacity", width = TG.COL_NUM },
+  { col = "flow", key = "net-flow", width = TG.COL_NUM },
   { col = "pct", key = "net-percent", width = TG.COL_PCT },
 }
 
@@ -1763,7 +1847,9 @@ local function build_table(parent, player, st)
     local l = header.add {
       type = "label", style = "caption_label",
       caption = { "", { "production-plus." .. c.key }, arrow },
-      tooltip = { "production-plus.sort-tooltip" },
+      tooltip = (c.col == "avg" or c.col == "cap" or c.col == "flow")
+        and { "", { "production-plus." .. c.key .. "-tooltip" }, "\n", { "production-plus.sort-tooltip" } }
+        or { "production-plus.sort-tooltip" },
       tags = { pp = "sort", col = c.col },
     }
     l.style.width = c.width or TG.COL_ITEM
@@ -1927,6 +2013,7 @@ end
 local function refresh(player, mode)
   if mode == true then mode = "full" elseif mode == false or mode == nil then mode = "hot" end
   local st = get_state(player.index)
+  st.pidx = player.index
   if not next(st.views) then return end
   local stats = stats_list(player, st)
 
@@ -1940,12 +2027,17 @@ local function refresh(player, mode)
     local set = hot_raw_keys(st)
     st.slice = ((st.slice or 0) + 1) % SLICES
     local list = st.raw_list
-    for i = st.slice + 1, #list, SLICES do set[list[i].key] = true end
+    -- the 1h average changes slowly: only re-read it for this slice, on the once-a-second pass
+    local avgset = (mode == "sort" and st.view == "table" and (st.kind == "items" or st.kind == "fluids")) and {} or nil
+    for i = st.slice + 1, #list, SLICES do
+      set[list[i].key] = true
+      if avgset then avgset[list[i].key] = true end
+    end
     if st.fresh then
-      for k in pairs(st.fresh) do set[k] = true end
+      for k in pairs(st.fresh) do set[k] = true; if avgset then avgset[k] = true end end
       st.fresh = nil
     end
-    reread(st, stats, set)
+    reread(st, stats, set, avgset)
     if mode == "sort" and game.tick - (st.discovered or 0) >= DISCOVER_INTERVAL then
       discover_keys(st, stats)
       st.discovered = game.tick
@@ -1954,6 +2046,9 @@ local function refresh(player, mode)
   end
 
   local resort = mode ~= "hot"
+  if st.kind == "pollution" and (mode == "full" or game.tick - (st.pl_tot_t or -1e9) >= PL.EVERY) then
+    PL.update_totals(player, st, stats)
+  end
   if resort and st.kind == "pollution" then PL.update_summary(player, st) end
   local searching = resort and st.search and st.search ~= ""
   local percent = st.mode == "percent"
@@ -2744,7 +2839,7 @@ local function export_csv(player, st)
   else
     if not st.raw_list then return end
     local rows = apply_quality(st.raw_list, st.panels.net.quality, st.kind)
-    add("name", "display_name", "quality", "produced_per_min", "consumed_per_min", "net_per_min", "net_percent")
+    add("name", "display_name", "quality", "produced_per_min", "consumed_per_min", "net_per_min", "net_percent", "average_net_per_min_1h", "capacity_per_min", "net_flow_per_min")
     local sorted = {}
     for _, r in ipairs(rows) do
       if matches_search(player.index, st, r.name) then sorted[#sorted + 1] = r end
@@ -2753,7 +2848,9 @@ local function export_csv(player, st)
     for _, r in ipairs(sorted) do
       add(r.name, translated(player.index, st.kind, r.name) or r.name, r.quality or "",
         string.format("%.2f", r.p), string.format("%.2f", r.c), string.format("%.2f", r.net),
-        r.p > EPS and string.format("%.2f", r.net / r.p * 100) or "")
+        r.p > EPS and string.format("%.2f", r.net / r.p * 100) or "", r.avg and string.format("%.2f", r.avg) or "",
+        (function() local c = CAP.lookup(player, st, r) return c and string.format("%.2f", c.cap) or "" end)(),
+        (function() local c = CAP.lookup(player, st, r) return c and string.format("%.2f", c.cap - r.c) or "" end)())
     end
   end
   local surface = resolve_surface(player, st)
@@ -2764,6 +2861,165 @@ local function export_csv(player, st)
   player.print { "production-plus.csv-written", file }
 end
 
+
+---------------------------------------------------------------------------
+-- Capacity (Table view): what the force's assemblers and furnaces could make per
+-- minute if they all ran. Scanned a 512x512-tile block at a time in rings around
+-- the origin, only while the Table view is open, cached for 5 minutes per surface.
+---------------------------------------------------------------------------
+
+CAP.BLOCK = 512
+CAP.BLOCKS_PER_TICK = 2
+CAP.ENTS_PER_TICK = 150
+CAP.MARGIN = 4          -- empty rings past the farthest machine before stopping
+CAP.MAX_RING = 80
+CAP.TTL = 18000         -- 5 minutes
+
+function CAP.ring_block(R, i)
+  if R == 0 then return 0, 0 end
+  local side = 2 * R
+  local k = i % (4 * side)
+  if k < side then return -R + k, -R end
+  k = k - side
+  if k < side then return R, -R + k end
+  k = k - side
+  if k < side then return R - k, R end
+  k = k - side
+  return -R, R - k
+end
+
+-- Per recipe: products per craft (after probability), cached (prototype data only).
+CAP.recipes = {}   -- prototype data only, safe to keep outside storage
+function CAP.products(recipe)
+  local c = CAP.recipes[recipe.name]
+  if c then return c end
+  c = { energy = recipe.energy > 0 and recipe.energy or 0.5, list = {} }
+  for _, p in ipairs(recipe.products or {}) do
+    if p.type == "item" or p.type == "fluid" then
+      local amt = p.amount or (((p.amount_min or 0) + (p.amount_max or 0)) / 2)
+      amt = (amt + (p.extra_count_fraction or 0)) * (p.probability or 1)
+      if amt > 0 then c.list[#c.list + 1] = { kind = p.type == "item" and "items" or "fluids", name = p.name, amount = amt } end
+    end
+  end
+  CAP.recipes[recipe.name] = c
+  return c
+end
+
+function CAP.surfaces(player, st)
+  if st.surface == UNIVERSE then
+    local out = {}
+    for _, s in pairs(game.surfaces) do
+      if s.valid and s.name ~= GRAPH_SURFACE then out[#out + 1] = s end
+    end
+    return out
+  end
+  return { resolve_surface(player, st) or player.surface }
+end
+
+function CAP.fresh(force, surface)
+  local c = storage.cap and storage.cap[force.name] and storage.cap[force.name][surface.name]
+  return c and game.tick - c.t < CAP.TTL
+end
+
+-- One step of scanning for this player's view.
+function CAP.step(player, st)
+  storage.cap = storage.cap or {}
+  local force = player.force
+  local scan = storage.cap_scan and storage.cap_scan[force.name]
+  if not scan then
+    for _, s in ipairs(CAP.surfaces(player, st)) do
+      if not CAP.fresh(force, s) then
+        storage.cap_scan = storage.cap_scan or {}
+        scan = { surface = s.name, R = 0, i = 0, last = 0, ents = {}, head = 1, acc = {} }
+        storage.cap_scan[force.name] = scan
+        break
+      end
+    end
+    if not scan then return end
+  end
+  local surface = game.surfaces[scan.surface]
+  if not (surface and surface.valid) then storage.cap_scan[force.name] = nil return end
+
+  -- 1) find machines, a few blocks per tick
+  if not scan.found then
+    for _ = 1, CAP.BLOCKS_PER_TICK do
+      local bx, by = CAP.ring_block(scan.R, scan.i)
+      local B = CAP.BLOCK
+      local ok, list = pcall(function()
+        return surface.find_entities_filtered {
+          area = { { bx * B - B / 2, by * B - B / 2 }, { bx * B + B / 2, by * B + B / 2 } },
+          type = { "assembling-machine", "furnace" }, force = force,
+        }
+      end)
+      if ok and list and #list > 0 then
+        scan.last = scan.R
+        for _, e in ipairs(list) do scan.ents[#scan.ents + 1] = e end
+      end
+      scan.i = scan.i + 1
+      if scan.R == 0 or scan.i >= 8 * scan.R then scan.R, scan.i = scan.R + 1, 0 end
+      if (scan.R > scan.last + CAP.MARGIN and scan.R > CAP.MARGIN) or scan.R > CAP.MAX_RING then
+        scan.found = true
+        break
+      end
+    end
+  end
+
+  -- 2) read machines, a bounded number per tick
+  local stop = math.min(#scan.ents, scan.head + CAP.ENTS_PER_TICK - 1)
+  for k = scan.head, stop do
+    local e = scan.ents[k]
+    scan.ents[k] = false
+    if e and e.valid then
+      pcall(function()
+        local recipe = e.get_recipe()
+        if not recipe and e.type == "furnace" then
+          local pr = e.previous_recipe
+          local name = pr and (pr.name and (type(pr.name) == "string" and pr.name or pr.name.name))
+          recipe = name and prototypes.recipe[name]
+        end
+        if not recipe then return end
+        local info = CAP.products(recipe)
+        local per_min = (e.crafting_speed or 1) * (1 + (e.productivity_bonus or 0)) * 60 / info.energy
+        local running = e.status == defines.entity_status.working
+        for _, p in ipairs(info.list) do
+          local key = p.kind .. "|" .. p.name
+          local a = scan.acc[key]
+          if not a then a = { cap = 0, n = 0, run = 0 }; scan.acc[key] = a end
+          a.cap = a.cap + per_min * p.amount
+          a.n = a.n + 1
+          if running then a.run = a.run + 1 end
+        end
+      end)
+    end
+  end
+  scan.head = stop + 1
+
+  if scan.found and scan.head > #scan.ents then
+    storage.cap[force.name] = storage.cap[force.name] or {}
+    storage.cap[force.name][scan.surface] = { t = game.tick, items = scan.acc }
+    storage.cap_scan[force.name] = nil
+  end
+end
+
+-- Capacity for a table row: summed over the shown surfaces. nil = not scanned yet,
+-- false = nothing makes it. Only for normal quality (or merged) rows.
+function CAP.lookup(player, st, r)
+  if r.quality and r.quality ~= "normal" then return false end
+  local key = st.kind .. "|" .. r.name
+  local total, n, run, any, missing = 0, 0, 0, false, false
+  local fc = storage.cap and storage.cap[player.force.name]
+  for _, s in ipairs(CAP.surfaces(player, st)) do
+    local c = fc and fc[s.name]
+    if not c then missing = true
+    else
+      local a = c.items[key]
+      if a then total, n, run, any = total + a.cap, n + a.n, run + a.run, true end
+    end
+  end
+  if missing and not any then return nil end
+  if not any then return false end
+  return { cap = total, n = n, run = run }
+end
 
 ---------------------------------------------------------------------------
 -- Pollution tab: Emitted / Absorbed / Net, from the game's pollution statistics.
@@ -2804,8 +3060,57 @@ function PL.update_summary(player, st)
   end
   set(sum.e, "emitted", fmt_amount(e))
   set(sum.a, "absorbed", fmt_amount(a))
-  set(sum.n, "net", fmt_net(net))
+  set(sum.n, "net", fmt_net(net), math.abs(net) < 0.05 and CLR.WHITE or net > 0 and CLR.COLOR_RED or CLR.COLOR_GREEN)
   set(sum.s, "pollution-on-surface", ok and short(total or 0) or "?")
+end
+
+-- Net graph: the whole surface's balance instead of per-source lines. The game only
+-- keeps history per source, so the mod sums the last minute of every source every
+-- 2 seconds while the tab is open; the graph fills in from when it's opened.
+PL.EVERY = 120
+
+function PL.update_totals(player, st, stats)
+  st.pl_tot_t = game.tick
+  local sc = SCALE_BY_KEY.one_minute
+  local e, a = 0, 0
+  for _, r in ipairs(st.raw_list or {}) do
+    for _, s in ipairs(stats) do
+      e = e + read_count(s, r.name, "input", sc)
+      a = a + read_count(s, r.name, "output", sc)
+    end
+  end
+  local surface = resolve_surface(player, st) or player.surface
+  local ok, total = pcall(function() return surface.get_total_pollution() end)
+  st.pl_tot = { e, a, e - a, ok and total or 0 }
+  st.pl_surface = surface.name
+end
+
+function PL.sample(st, desc)
+  return st.pl_tot
+end
+
+function PL.descs(st, g)
+  local pollutant = "pollution"
+  pcall(function()
+    local surface = game.surfaces[st.pl_surface or ""] or nil
+    if surface and surface.pollutant_type then pollutant = surface.pollutant_type.name end
+  end)
+  local sig = "pl-totals2|" .. pollutant
+  if g.sig == sig then return end
+  local cloud = pick_sprite("airborne-pollutant/" .. pollutant, "airborne-pollutant/pollution", "utility/questionmark")
+  local function d(field, key, sprite, color, extra)
+    local t = { custom = true, pl = true, bkey = "pl|" .. key, key = "pl|" .. key, field = field, sprite = sprite, color = color }
+    for k, v in pairs(extra or {}) do t[k] = v end
+    return t
+  end
+  g.descs = {
+    d(1, "emitted", cloud, { r = 0.9, g = 0.35, b = 0.29 }),
+    d(2, "absorbed", pick_sprite("entity/tree-01", "item/wood", "utility/questionmark"), { r = 0.35, g = 0.78, b = 0.35 }),
+    d(4, "surface", cloud, { r = 0.78, g = 0.42, b = 0.35 },
+      { own = true, dash = true, icon_scale = 0.75, icon_tint = { r = 0.6, g = 0.6, b = 0.6, a = 0.6 } }),
+  }
+  g.sig, g.dirty, g.panel = sig, true, "net"
+  g.signed = false
 end
 
 -- Pollution sources aren't in the startup translation list (that's items and fluids):
@@ -3878,7 +4183,7 @@ script.on_event(defines.events.on_gui_click, function(e)
       ts.asc = not ts.asc
     else
       ts.col = tags.col
-      ts.asc = (tags.col == "item" or tags.col == "net" or tags.col == "pct")
+      ts.asc = (tags.col == "item" or tags.col == "net" or tags.col == "avg" or tags.col == "flow" or tags.col == "pct")
     end
     st.tsort = ts
     st.panels.net.order = nil
@@ -4049,6 +4354,7 @@ script.on_event(defines.events.on_tick, function(e)
         if t % PW.LIST_INTERVAL == 0 then power_refresh(player, st) end
       else
         continue_views(st)
+        if st.view == "table" and (st.kind == "items" or st.kind == "fluids") then CAP.step(player, st) end
         if t % FULL_INTERVAL == 0 then
           refresh(player, "sort")
         elseif t % LIST_INTERVAL == 0 then
