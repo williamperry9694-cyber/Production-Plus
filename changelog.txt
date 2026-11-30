@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.3.1
+Date: 2026-11-29
+  Bugfixes:
+    - Traffic overlay details panel no longer jumps back to the top every time it refreshes; numbers update in place and the scroll position is kept.
+---------------------------------------------------------------------------------------------------
 Version: 0.3.0
 Date: 2026-11-29
   Features:

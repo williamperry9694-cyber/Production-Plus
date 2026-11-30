@@ -8226,7 +8226,21 @@ function LG.tr_details(player, st)
     end
     return
   end
+  -- drawn into a recorder first: when the layout is unchanged only the numbers and colours
+  -- are updated in place, so the details keep their scroll position between refreshes
+  local rec = LG.rec_el({})
+  LG.tr_details_fill(player, st, rec)
+  local shape = LG.shape(rec)
+  local m = st.tr_map
+  local sel = m and m.sel
+  local key = sel and ((sel.t or "") .. "|" .. tostring(sel.key or sel.un or "")) or ""
+  if st.tr_det_shape == shape and st.tr_det_key == key and #det.children > 0 and LG.play(det, rec, false) then return end
   det.clear()
+  LG.play(det, rec, true)
+  st.tr_det_shape, st.tr_det_key = shape, key
+end
+
+function LG.tr_details_fill(player, st, det)
   local m = st.tr_map
   local a = LG.tr_sel_area(m)
   if not a then return end

@@ -11,7 +11,7 @@ Production Plus replaces the production window (same hotkey, same button) with a
 
 **[▶ Watch the 13-minute 0.3.0 demo (MP4)](media/demo.mp4)**
 
-**New in 0.3.0:** a **Logistics tab** for your robot networks and a **traffic overlay** on the map that draws every robot delivery route, shows which requester blocks are starving, and tells you whether it's because not enough is made or because the bots can't keep up.
+**New in 0.3.0** (0.3.1 fixes the traffic details panel's scroll position)**:** a **Logistics tab** for your robot networks and a **traffic overlay** on the map that draws every robot delivery route, shows which requester blocks are starving, and tells you whether it's because not enough is made or because the bots can't keep up.
 
 Also new since 0.2.4: a Pollution Table view, a per-planet Enemy tab with Vulcanus demolisher territories, and an overlay panel that shows pollution sources, enemy bases, power producers and consumers, and territories right on the map.
 
