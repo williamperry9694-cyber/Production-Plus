@@ -1,4 +1,44 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.3.0
+Date: 2026-11-29
+  Features:
+    - Every tab remembers its own time scale (shared between the Columns and Table views).
+    - New Logistics tab (Table view): every logistic network on the planet with roboports, logistic and construction bots, how busy they are and five checks (supply, charging, requests, storage, flow). Networks can be renamed; the name stays with the network's roboports.
+    - Logistics graphs: bots (total, busy, waiting to charge) and item transit (deliveries per minute for the top items), both following the tab's time scale.
+    - Logistics traffic overlay (6th slot on the map overlay panel): requester and buffer chests are grouped by what they request (so a block shows up even when nothing reaches it), with a bar for deliveries per minute and how full the requests are (yellow: bots short, red: not enough in the network). Provider chests are traced back over inserters, loaders and belts to the machines feeding them and grouped by those machines (by contents when nothing can be traced). Robot deliveries between groups are drawn as lines from a port on one area's border to a port on the other, coloured by item (the same colours as the Flow sub-tab), in three weights by items per minute, with dots moving in the direction of travel. Each item between two areas gets its own lane. Click a line, an area or a single chest on the map (or a row in the Routes panel) to see its chests: a comb inside each area connects the port to every provider or requester chest it serves, other routes fade back, and a label shows the item and rate. The Flow sub-tab's map buttons open it on that route.
+    - Traffic overlay details (click an area): for requesters, each item's fill, what's on the way, what's stored in the network and where, and whether it's short because not enough is made or because bots aren't bringing it fast enough, with what feeds it (machine type, count, rate, distance) and what to do. For providers, the machines behind them, how many are running and why the others are idle, what they could make, and where it goes.
+    - Belt walk length setting (gear): how many belt pieces to follow upstream from a provider chest, default 300.
+    - Logistics sub-tabs, each with four summary numbers, a table and an explanation of the picked row: Bots (how busy, items moved, trip length, which items keep the bots busy and the headroom left), Charging (queues and roboports low on energy), Flow (routes grouped by item, with distances and belt candidates), Requests (what's missing, delivered and made, the cause, and how many of the machine that makes it to add) and Storage (fill per chest, items nothing requests and where they are).
+  Optimizations:
+    - Traffic overlay: a refresh only redraws what changed (usually just the fill bars) instead of every line, dot and box every 5 seconds.
+    - Flow and Requests sub-tabs reuse their numbers for 3 seconds instead of recounting every second.
+    - Old provider traces, queued traces, chest groups of removed networks and names of removed roboports are cleaned out of the save every hour.
+---------------------------------------------------------------------------------------------------
+Version: 0.2.6
+Date: 2026-11-28
+  Features:
+    - Enemy tab shows different information per planet. Planets without enemies show "Planet not relevant, no enemies here."
+    - Vulcanus (and any planet with demolisher territories): a map in place of the graph and a list of the guarded territories touching your safe area (the spawn zone plus every territory you've cleared). Each row shows the territory's direction and distance from spawn, which demolisher guards it, how far it is from your nearest building, and where its demolisher is.
+    - Click a territory to focus the tab's map on it. "Show in map view" opens the real map on it with its outline and patrol route, and the demolisher at its real position while your radars see it, or as a predicted circle along its route otherwise, growing from 48 to 128 tiles over 5 minutes since it was last seen. After that it reads "somewhere on its route". The drawings are removed when you leave map view.
+    - The Enemy tab's map has zoom, move and fit buttons, and zooms with the mouse wheel. With nothing selected it shows every frontier territory as a faint outline; the selected one gets a yellow border, its patrol route and the demolisher or its predicted circle.
+    - New overlay panel under the map-view toggles (map view only): Pollution sources, Enemy bases, Power producers, Power consumers and Territories. Each shows every group of its kind on the planet you're viewing, with the Groups or Territories panel to step through them; click a box on the map to select it. Planets without a scan yet are scanned on the spot.
+    - Power producer/consumer and pollution source "show on map" buttons, and "Show on map" for spawners (now one circle per enemy base that has any spawner in your pollution), open a map-view session: the group boxes stay until you leave map view, switch planets, open a building or close the new Groups panel. The panel sits beside the surfaces list; click a group, use the arrows or left-click a box on the map to select it (selected turns yellow). Boxes are thicker.
+    - A Territories panel opens beside the surfaces list in map view, only after "Show in map view". Click a territory or use the arrows to jump between territories; each one shows whether its demolisher is seen, estimated or lost. You can also left-click a territory on the map to select it. The panel and drawings close with its X, or when you leave map view, switch planets or open a building.
+    - Sightings are checked in the background every 5 seconds, and several times a second for the selected territory, so the map updates as soon as a radar catches it. Killing a demolisher updates the list.
+---------------------------------------------------------------------------------------------------
+Version: 0.2.5
+Date: 2026-11-28
+  Features:
+    - Pollution tab now has a Table view: totals, Enemy contact, Sources and Dirtiest products, under the surface's Net graph.
+    - Enemy contact: spawners on your map inside the cloud, pollution absorbed by spawners, and how far the nearest spawner outside is from the cloud's edge, with a button to show the spawners on the map.
+    - Sources: every building type that pollutes with its count, emitted, share and per-building amount, plus a button that shows it on the map (click again for the next cluster). What absorbs it is listed below.
+    - Dirtiest products: pollution per minute and per 1,000 made for each item, counting the building that makes it.
+    - Buildings and spawners are scanned in the background only while the Pollution Table view is open, and cached for 5 minutes.
+    - Pollution Net graph: a line for what spawners absorb, with a spawner icon.
+    - Pollution tab: on planets without pollution (Vulcanus, Fulgora, Aquilo, space platforms, and modded planets without a pollutant) it shows "Planet not relevant, pollution has no effect here." and reads nothing.
+  Bugfixes:
+    - Capacity tooltip said "/m/m" and "1 machines".
+---------------------------------------------------------------------------------------------------
 Version: 0.2.4
 Date: 2026-11-28
   Features:

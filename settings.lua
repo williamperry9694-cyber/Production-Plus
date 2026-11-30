@@ -20,4 +20,15 @@ data:extend({
     order = "b",
     hidden = true,
   },
+  {
+    -- logistics traffic: belt pieces followed upstream from a provider chest
+    type = "int-setting",
+    name = "pp-belt-walk",
+    setting_type = "runtime-per-user",
+    default_value = 300,
+    minimum_value = 50,
+    maximum_value = 5000,
+    order = "c",
+    hidden = true,
+  },
 })

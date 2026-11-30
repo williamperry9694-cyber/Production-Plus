@@ -9,9 +9,11 @@ Production Plus replaces the production window (same hotkey, same button) with a
 
 ![Overview](media/00-overview.gif)
 
-**[▶ Watch the 6-minute demo (MP4)](media/demo.mp4)**
+**[▶ Watch the 13-minute 0.3.0 demo (MP4)](media/demo.mp4)**
 
-**New in 0.2.4:** Capacity and Net flow columns in the Table view: see what your machines *could* make, and whether a deficit is a real shortage or just a buffer draining.
+**New in 0.3.0:** a **Logistics tab** for your robot networks and a **traffic overlay** on the map that draws every robot delivery route, shows which requester blocks are starving, and tells you whether it's because not enough is made or because the bots can't keep up.
+
+Also new since 0.2.4: a Pollution Table view, a per-planet Enemy tab with Vulcanus demolisher territories, and an overlay panel that shows pollution sources, enemy bases, power producers and consumers, and territories right on the map.
 
 ---
 
@@ -21,7 +23,7 @@ Production Plus replaces the production window (same hotkey, same button) with a
 Every panel has its own graph, its own quality filter, and the same lines, colours and icons as vanilla. The Net panel shows deficits in red and surpluses in green, centred on a zero line.
 
 ### Every time scale `0.1.0`
-5s to All, just like vanilla, with smooth, continuously gliding graphs.
+5s to All, just like vanilla, with smooth, continuously gliding graphs. Each tab remembers its own time scale `0.3.0`.
 
 ![Time scales](media/01-time-scales.gif)
 
@@ -92,6 +94,16 @@ Exports the current view to `script-output/production-plus/` for spreadsheets.
 
 ![Pollution tab](media/12-pollution.gif)
 
+### Pollution Table view `0.2.5`
+Under the surface's Net graph:
+- **Enemy contact:** spawners on your map inside the cloud, how much pollution they absorb, and how far the nearest spawner outside is from the cloud's edge, with a button to show them on the map.
+- **Sources:** every polluting building type with its count, emitted, share and per-building amount, and a button that shows it on the map (click again for the next cluster). What absorbs the pollution is listed below.
+- **Dirtiest products:** pollution per minute and per 1,000 made for each item, counting the building that makes it.
+
+Planets where pollution does nothing (Vulcanus, Fulgora, Aquilo, platforms) say so instead of showing empty panels. Buildings are only scanned while this view is open, and cached for 5 minutes.
+
+![Pollution Table view](media/20-pollution-table.webp)
+
 ### Enemy tab (Table view) `0.2.1`
 - **Evolution:** evolution over time for the selected planet, plus how much of it comes from **time**, **pollution** and **spawner kills**. The game keeps no evolution history, so the mod records it, starting from when you install it.
 - **Expansion, as seen by your radars:** an estimated countdown to the next expansion, the size of the last settler party, new bases seen, and a button to show the newest ones on the map. Anything outside radar coverage isn't counted.
@@ -99,12 +111,68 @@ Exports the current view to `script-output/production-plus/` for spreadsheets.
 
 ![Enemy tab](media/14-enemy.gif)
 
+### Demolisher territories (Vulcanus) `0.2.6`
+The Enemy tab shows what matters on each planet. On Vulcanus it's a map and a list of the territories touching your safe area: direction and distance from spawn, which demolisher guards it, how close it is to your nearest building, and where the demolisher is.
+- Click a territory to focus the map on it. **Show in map view** opens the real map with its outline and patrol route.
+- The demolisher is drawn where your radars see it, or as a predicted circle along its route that grows the longer it goes unseen.
+
+![Vulcanus territories](media/19-enemy-vulcanus.webp)
+
+![Territories on the map](media/18-territories.webp)
+
+### Map overlay panel `0.2.6`
+A row of buttons under the map-view toggles shows every group of one kind on the planet you're looking at: **pollution sources, enemy bases, power producers, power consumers, territories** and, since 0.3.0, **logistics traffic**. Step through the groups in the panel beside the surfaces list, or click a box on the map. In the zoomed-in view the buttons move into a column beside the minimap `0.3.0`.
+
+![Pollution sources on the map](media/16-overlay-pollution.webp)
+
+![Power producers and consumers on the map](media/17-overlay-power.webp)
+
+![Enemy bases in your pollution](media/21-enemy-bases.webp)
+
+### Logistics tab `0.3.0`
+Every logistic network on the planet in one list: roboports, logistic and construction bots, how busy they are, and five checks (supply, charging, requests, storage, flow). Rename a network and the name stays with its roboports. The graphs show bots (total, busy, waiting to charge) and deliveries per minute for the top items.
+
+Five sub-tabs, each with four summary numbers, a table and an explanation of the row you pick:
+- **Bots:** how busy they are, items moved, trip length, which items keep the bots busy and the headroom left.
+- **Charging:** queues and roboports low on energy.
+- **Flow:** routes grouped by item, with distances and the routes that would be better as a belt.
+- **Requests:** what's missing, what's delivered and made, the cause, and how many of the machine that makes it (assembler, furnace, foundry…) to add.
+- **Storage:** fill per chest, and items nothing requests and where they are.
+
+![Logistics: Bots](media/22-logistics-bots.webp)
+
+![Logistics: Flow](media/23-logistics-flow.webp)
+
+![Logistics: Requests](media/24-logistics-requests.webp)
+
+![Logistics: Storage](media/25-logistics-storage.webp)
+
+### Logistics traffic overlay `0.3.0`
+The robot deliveries on the map, at a glance.
+- **Requester blocks** are grouped by what they request, so a block shows up even when nothing reaches it. A bar shows how full the requests are: yellow when the bots are short, red when the network doesn't have enough.
+- **Provider chests** are traced back over inserters, loaders and belts to the machines that feed them, and grouped by those machines. *Belt walk length* in the settings sets how far it follows a belt.
+- **Routes** are lines between ports on the areas' borders, coloured by item, in three weights by items per minute, with dots moving in the direction of travel.
+- **Click a line, an area or a chest** to see its chests: a comb connects the port to every chest it serves, the other routes fade back, and a label shows the item and rate.
+- **Details:** click an area to see each item's fill, what's on the way, what's stored in the network and where, whether it's short because not enough is made or because the bots aren't bringing it fast enough, which machines feed it, and what to do about it. For providers it shows the machines behind them, how many are running and why the others are idle.
+- **Stay in map view** lets you zoom in close without switching to the world view; **Show in world view** keeps the overlay when you do.
+
+It only redraws what changed, and only moves the dots that are on screen.
+
+![Traffic overlay](media/26-traffic-overlay.webp)
+
+![Routes and labels](media/27-traffic-routes.webp)
+
+![Details panel](media/28-traffic-details.webp)
+
+![Combs and moving dots](media/29-traffic-combs.webp)
+
 ### Settings `0.2.1`
 The gear button at the end of the control row opens the settings:
 - **Window mode** `0.2.0`**:** Production Plus by default, Vanilla by default, or Production Plus only.
 - **Graph scale** `0.2.1`**:** fits the graphs to your screen, from 50% to 300% in 5% steps. While settings are open, each graph shows a yellow frame, so you can see when it just touches the edges of its box.
+- **Belt walk length** `0.3.0`**:** how many belt pieces the traffic overlay follows upstream from a provider chest, 300 by default.
 
-Both are saved per player and follow you across saves.
+All are saved per player and follow you across saves.
 
 ![Settings and graph scale](media/13-settings-graph-scale.gif)
 

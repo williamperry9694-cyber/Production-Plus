@@ -90,3 +90,11 @@ styles.pp_bar_mid = {
   width = 2,
   graphical_set = { base = { filename = "__production-plus__/graphics/mid.png", position = { 0, 0 }, size = { 2, 13 } } },
 }
+
+-- Left-click on the map, used only while a territory map-view session is running.
+-- consuming = "none": the game and other mods still get the click.
+data:extend { { type = "custom-input", name = "pp-map-click", key_sequence = "mouse-button-1", consuming = "none" } }
+data:extend {
+  { type = "custom-input", name = "pp-wheel-in", key_sequence = "mouse-wheel-up", consuming = "none" },
+  { type = "custom-input", name = "pp-wheel-out", key_sequence = "mouse-wheel-down", consuming = "none" },
+}
