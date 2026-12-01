@@ -11,6 +11,10 @@ Production Plus replaces the production window (same hotkey, same button) with a
 
 **[▶ Watch the 13-minute 0.3.0 demo (MP4)](media/demo.mp4)**
 
+**New in 0.3.3:** the Power tab's third graph is now **Production vs demand**, with brownouts shaded red and full history the moment it opens.
+
+**New in 0.3.2:** **power groups** (blocks of similar buildings that actually draw power, with adjustable cut-offs) on the map and in the Power tab, which moves to the Table view with three graphs; a **Cloud and enemies** graph and a one-line assessment in the Pollution Table view; a Pollution Net graph with full history; and more control over the map overlay panel (hide it, keep it beside the minimap, tuck it away, nudge it into place).
+
 **New in 0.3.0** (0.3.1 fixes the traffic details panel's scroll position)**:** a **Logistics tab** for your robot networks and a **traffic overlay** on the map that draws every robot delivery route, shows which requester blocks are starving, and tells you whether it's because not enough is made or because the bots can't keep up.
 
 Also new since 0.2.4: a Pollution Table view, a per-planet Enemy tab with Vulcanus demolisher territories, and an overlay panel that shows pollution sources, enemy bases, power producers and consumers, and territories right on the map.
@@ -70,9 +74,10 @@ Per panel: show every quality separately, merge them together, or pick a single 
 ![Quality](media/09-quality.gif)
 
 ### Power tab `0.2.0`
-Every electric network on the surface in one list: production, demand, satisfaction, stored energy, accumulator charge and time until empty. Networks are labelled by direction and distance from spawn, and you can rename them.
-- Click a network to graph it on its own, with a minimap preview.
-- Idle networks are hidden, with one click to show them.
+Every electric network on the surface in one list: production, demand, satisfaction, stored energy, accumulator charge and time until empty. Networks are labelled by direction and distance from spawn, and you can rename them. Since 0.3.2 the Power tab is in the Table view.
+- Click a network to graph it on its own. Idle networks are hidden, with one click to show them.
+- **Three graphs** `0.3.2`: production per building type, consumption per building type, and **Production vs demand** `0.3.3`: production (yellow) and demand (blue) on one axis, with any brownout shaded red between them. It reads the game's own history, so it's full the moment the tab opens.
+- **Producer and consumer groups** `0.3.2`: blocks of similar buildings (any tier, within about 16 tiles of each other) with what they draw or make right now. Click a group to graph that building type alone, double-click to show it on the map, and untick it to leave it off the map overlay. Inserters, loaders and buildings under 50 kW never form groups.
 
 ![Power networks](media/07-power-networks.gif)
 
@@ -88,14 +93,16 @@ Exports the current view to `script-output/production-plus/` for spreadsheets.
 
 ### Pollution tab `0.2.1`
 **Emitted**, **Absorbed** and **Net** panels show which buildings put out pollution and what soaks it up: ground, trees and spawners. Spores on Gleba are shown the same way.
-- The **Net graph** `0.2.3` shows the whole surface's balance: total emitted (red), total absorbed (green), and a dashed trend of the pollution on the surface on its own scale. It fills in from when you open the tab.
+- The **Net graph** `0.2.3` shows the whole surface's balance. Since 0.3.2 it's a thick net line around zero (red while the cloud grows, green while it shrinks) with emitted and absorbed as thin lines, and it has full history from the game's statistics the moment it opens.
 - In the Net list, emitters are red and absorbers green `0.2.3`. The summary shows the totals and the amount currently on the surface, and Net turns green when the cloud is shrinking.
 - Search, pins, click-to-graph, lock and flip all work here too.
 
 ![Pollution tab](media/12-pollution.gif)
 
 ### Pollution Table view `0.2.5`
-Under the surface's Net graph:
+- **Cloud and enemies** `0.3.2`: three strips on one time axis. **Pollution on surface** (dashed where it's estimated backwards from today's total, solid once recorded), **cloud size** in chunks with the spawners inside it, and **pollution absorbed by spawners**, with a red mark for every enemy group that sets off, an estimate of biters sent per minute, and the last group with a map button. A one-line **assessment** above them sums it up (cloud growing or shrinking, nests absorbing, the next nest, attack pressure), coloured green, amber or red. Cloud size, spawners in the cloud and enemy groups are recorded in the background from when you install the mod.
+
+Under the graph:
 - **Enemy contact:** spawners on your map inside the cloud, how much pollution they absorb, and how far the nearest spawner outside is from the cloud's edge, with a button to show them on the map.
 - **Sources:** every polluting building type with its count, emitted, share and per-building amount, and a button that shows it on the map (click again for the next cluster). What absorbs the pollution is listed below.
 - **Dirtiest products:** pollution per minute and per 1,000 made for each item, counting the building that makes it.
@@ -122,6 +129,8 @@ The Enemy tab shows what matters on each planet. On Vulcanus it's a map and a li
 
 ### Map overlay panel `0.2.6`
 A row of buttons under the map-view toggles shows every group of one kind on the planet you're looking at: **pollution sources, enemy bases, power producers, power consumers, territories** and, since 0.3.0, **logistics traffic**. Step through the groups in the panel beside the surfaces list, or click a box on the map. In the zoomed-in view the buttons move into a column beside the minimap `0.3.0`.
+- **Power groups** `0.3.2`: producers and consumers are shown as blocks of similar buildings. Active groups are outlined, idle ones dashed as potential big draws. **Min** and **Max** cut-offs (per overlay, in MW, with −/+ buttons) hide the small and the huge.
+- **Your panel, your way** `0.3.2`: in the settings you can hide the panel, keep it beside the minimap in map view too (with a ▶ button that tucks it away behind the minimap), and nudge the bar and the column into place separately.
 
 ![Pollution sources on the map](media/16-overlay-pollution.webp)
 
@@ -171,8 +180,9 @@ The gear button at the end of the control row opens the settings:
 - **Window mode** `0.2.0`**:** Production Plus by default, Vanilla by default, or Production Plus only.
 - **Graph scale** `0.2.1`**:** fits the graphs to your screen, from 50% to 300% in 5% steps. While settings are open, each graph shows a yellow frame, so you can see when it just touches the edges of its box.
 - **Belt walk length** `0.3.0`**:** how many belt pieces the traffic overlay follows upstream from a provider chest, 300 by default.
+- **Map overlay panel** `0.3.2`**:** show or hide it, keep it beside the minimap (collapsible), and a bar offset and a column offset to nudge each position 4 px at a time (Shift: 20 px).
 
-All are saved per player and follow you across saves.
+Since 0.3.2 the settings are grouped by what they affect. All are saved per player and follow you across saves.
 
 ![Settings and graph scale](media/13-settings-graph-scale.gif)
 

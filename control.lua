@@ -10,6 +10,7 @@ local GRAPH_SURFACE = "pp-graphs"
 -- Vanilla production graph geometry (core/prototypes/style.lua)
 local GRAPH_W, GRAPH_H = 556, 200          -- px
 local M_LEFT, M_BOTTOM, M_TOP, M_RIGHT = 36, 24, 12, 40   -- right margin holds line-end icons
+local M_LEFT_W = 64                                         -- left margin of power graphs
 local AUTO_SERIES = 8
 local PX = 1 / 32                          -- tiles per px at zoom 1
 
@@ -29,8 +30,8 @@ for _, s in ipairs(SCALES) do SCALE_BY_KEY[s.key] = s end
 
 -- Tabs per view. A tab is only in Table view if it shows something different there.
 local TABS = {
-  columns = { "items", "fluids", "power", "pollution" },
-  table = { "items", "fluids", "pollution", "evolution", "logistics" },
+  columns = { "items", "fluids", "pollution" },
+  table = { "items", "fluids", "power", "pollution", "evolution", "logistics" },
 }
 
 -- What a row of a given tab is: items, fluids, or pollution sources (entities/tiles).
@@ -166,6 +167,17 @@ local function migrate()
   end
   pcall(rendering.clear, "production-plus")
   storage.open = {}
+  -- map group sessions hold groups worked out by the old version: drop them (and the cached
+  -- power scan) so the overlay is rebuilt with the new rules the next time it is opened
+  storage.ov_power, storage.gr_players = nil, nil
+  for index, st in pairs(storage.players or {}) do
+    if st.gr_map then
+      st.gr_map, st.gr_draw, st.gr_text, st.gr_panel = nil, nil, nil, nil
+      local p = game.get_player(index)
+      local f = p and p.gui.screen[EV.P.NAME]
+      if f and f.valid then f.destroy() end
+    end
+  end
   -- prototypes may have changed: translate again when needed
   storage.tr, storage.tr_queue, storage.tr_ids = nil, nil, nil
   storage.pscan_run = nil   -- scans restart; finished results are kept
@@ -809,12 +821,17 @@ local TICKS_PER_SAMPLE = {
   ten_hours = 7200, fifty_hours = 36000, two_hundred_fifty_hours = 180000,
   one_thousand_hours = 720000,
 }
-local function gdx(g) return (g.w - M_RIGHT - M_LEFT) / (POINTS - 1) end
+-- Left margin holds the axis labels; power labels ("100.0 MW") need more room.
+local function gml(g) return g.unit == "W" and M_LEFT_W or M_LEFT end
+-- Graph height and bottom margin: strips (pollution Table view) are shorter, and only the last shows time labels.
+local function gh(g) return g.h or GRAPH_H end
+local function gmb(g) return g.mb or M_BOTTOM end
+local function gdx(g) return (g.w - M_RIGHT - gml(g)) / (POINTS - 1) end
 
 local function graph_key(st)
   if st.kind == "power" then return "one_minute" end   -- power graph is sampled by the mod at 1m resolution
   if st.kind == "logistics" then return LG.gkey(st) end
-  if st.kind == "evolution" and (st.scale == "five_seconds" or st.scale == "one_minute") then return "ten_minutes" end
+  if (st.kind == "evolution" or (st.kind == "pollution" and st.view == "table")) and (st.scale == "five_seconds" or st.scale == "one_minute") then return "ten_minutes" end
   return st.scale == "all" and "one_thousand_hours" or st.scale
 end
 
@@ -854,6 +871,9 @@ local function read_buffer(st, stats, desc, n)
     bufs[desc.bkey] = b
   end
   if desc.lg then LG.read(st, desc, b, n) return end
+  if desc.pltot then PL.read_tot(st, stats, b, n) return end
+  if desc.ph then PL.read_hist(st, stats, desc, b, n) return end
+  if desc.pwhist then PL.pw_read(st, desc, b, n) return end
   if desc.evo then
     -- recorded by the mod every sample (see EV.record), read straight from storage
     local rec = storage.evo and storage.evo[desc.surface]
@@ -909,12 +929,18 @@ local function sample_value(b, m, panel, mps, desc)
   local sum, cnt = 0, 0
   local data = b.data
   local field = desc and desc.field
+  if desc and desc.raw then
+    local d = data[m]
+    return d and d[field]
+  end
   for j = 0, SMOOTH - 1 do
     local d = data[m - j]
-    if d then
+    if d and field then
+      local x = d[field]
+      if x then cnt, sum = cnt + 1, sum + x end
+    elseif d then
       cnt = cnt + 1
-      if field then sum = sum + d[field]
-      elseif panel == "production" then sum = sum + d[1]
+      if panel == "production" then sum = sum + d[1]
       elseif panel == "consumption" then sum = sum + d[2]
       else sum = sum + d[1] - d[2] end
     end
@@ -943,7 +969,11 @@ local function destroy_graph_objects(g)
   for _, ic in pairs(g.icons or {}) do
     for _, o in pairs(ic.objs) do if o.valid then o.destroy() end end
   end
-  g.statics, g.segs, g.vals, g.icons = {}, {}, {}, {}
+  for _, mk in pairs(g.marks or {}) do
+    for _, o in ipairs(mk) do if o.valid then o.destroy() end end
+  end
+  for _, o in pairs(g.gaps or {}) do if o.valid then o.destroy() end end
+  g.statics, g.segs, g.vals, g.icons, g.marks, g.mark_t, g.gaps = {}, {}, {}, {}, {}, nil, {}
 end
 
 local function clear_graphs(st)
@@ -959,12 +989,12 @@ end
 
 -- q may be fractional (for panning).
 local function world_x(g, o, q)
-  return o.x + (M_LEFT + (q - g.base) * gdx(g)) * PX
+  return o.x + (gml(g) + (q - g.base) * gdx(g)) * PX
 end
 
 local function ypx(g, v)
-  local y0, y1 = M_TOP, GRAPH_H - M_BOTTOM
-  local lo = g.signed and -g.ymax or 0
+  local y0, y1 = M_TOP, gh(g) - gmb(g)
+  local lo = g.ymin or (g.signed and -g.ymax or 0)
   local f = (v - lo) / (g.ymax - lo)
   if f < 0 then f = 0 elseif f > 1 then f = 1 end
   return y1 - f * (y1 - y0)
@@ -974,7 +1004,7 @@ end
 local function seg_style(g, si)
   local d0 = g.descs[si]
   local base = (d0 and d0.color) or LINE_COLORS[si]
-  if d0 and d0.pl then return base, d0.own and 1 or 1.5 end   -- totals: not tied to row hover
+  if d0 and d0.pl then return base, d0.thick and 2.5 or (d0.own and 1 or 1.5) end   -- totals: not tied to row hover
   local hk = g.hover
   if not hk then return base, 1 end
   local desc = g.descs[si]
@@ -996,15 +1026,17 @@ local function create_icons(st, g, surface, players)
   g.icons = {}
   local scale = ICN.PX / 32   -- icons render one tile (32 px) per scale unit
   for si, desc in ipairs(g.descs) do
-    local objs = {}
-    objs.lead = rendering.draw_line { color = desc.color or LINE_COLORS[si], width = 1, from = { 0, 0 }, to = { 0, 0 }, surface = surface, players = players }
-    local sc = scale * (desc.icon_scale or 1)
-    objs.spr = rendering.draw_sprite { sprite = icon_sprite(st, desc), target = { 0, 0 }, x_scale = sc, y_scale = sc,
-      tint = desc.icon_tint, surface = surface, players = players }
-    if desc.quality and desc.quality ~= "normal" and helpers.is_valid_sprite_path("quality/" .. desc.quality) then
-      objs.q = rendering.draw_sprite { sprite = "quality/" .. desc.quality, target = { 0, 0 }, x_scale = scale * 0.5, y_scale = scale * 0.5, surface = surface, players = players }
+    if not desc.noicon then
+      local objs = {}
+      objs.lead = rendering.draw_line { color = desc.color or LINE_COLORS[si], width = 1, from = { 0, 0 }, to = { 0, 0 }, surface = surface, players = players }
+      local sc = scale * (desc.icon_scale or 1)
+      objs.spr = rendering.draw_sprite { sprite = icon_sprite(st, desc), target = { 0, 0 }, x_scale = sc, y_scale = sc,
+        tint = desc.icon_tint, surface = surface, players = players }
+      if desc.quality and desc.quality ~= "normal" and helpers.is_valid_sprite_path("quality/" .. desc.quality) then
+        objs.q = rendering.draw_sprite { sprite = "quality/" .. desc.quality, target = { 0, 0 }, x_scale = scale * 0.5, y_scale = scale * 0.5, surface = surface, players = players }
+      end
+      g.icons[si] = { objs = objs, y = 0, ly = 0 }
     end
-    g.icons[si] = { objs = objs, y = 0, ly = 0 }
   end
 end
 
@@ -1012,12 +1044,20 @@ end
 local function layout_icons(g, o, qh)
   local order = {}
   for si, ic in pairs(g.icons) do
-    local v = g.vals[si] and g.vals[si][qh] or 0
-    ic.ly = ypx(g, v)
+    local v = g.vals[si] and g.vals[si][qh]
+    if g.range then
+      -- strips: a line that hasn't reached "now" (estimate before recording) has no end icon
+      local on = v ~= nil
+      if ic.on ~= on then
+        ic.on = on
+        for _, obj in pairs(ic.objs) do if obj.valid then obj.visible = on end end
+      end
+    end
+    ic.ly = ypx(g, v or (g.ymin or 0))
     order[#order + 1] = si
   end
   table.sort(order, function(a, b) return g.icons[a].ly < g.icons[b].ly end)
-  local top, bottom = ICN.PX / 2, GRAPH_H - M_BOTTOM
+  local top, bottom = ICN.PX / 2, gh(g) - gmb(g)
   local last = -1e9
   for _, si in ipairs(order) do
     local ic = g.icons[si]
@@ -1064,11 +1104,11 @@ local function place_statics(g, o, now_q)
     end
   end
   if g.cam and g.cam.valid then
-    g.cam.position = { vl + g.w * PX / 2, o.y + GRAPH_H * PX / 2 }
+    g.cam.position = { vl + g.w * PX / 2, o.y + gh(g) * PX / 2 }
   end
   if g.fit and g.fit.valid then
     g.fit.left_top = { vl + PX, o.y + PX }
-    g.fit.right_bottom = { vl + (g.w - 1) * PX, o.y + (GRAPH_H - 1) * PX }
+    g.fit.right_bottom = { vl + (g.w - 1) * PX, o.y + (gh(g) - 1) * PX }
   end
 end
 
@@ -1077,6 +1117,7 @@ local function draw_segment(g, o, si, q, surface, players)
   local a, b = vals[q - 1], vals[q]
   if not (a and b) then return end
   local color, width = seg_style(g, si)
+  if g.descs[si] and g.descs[si].signcolor then color = PL.sign_color(a, b) end
   local args = {
     color = color, width = width,
     from = { world_x(g, o, q - 1), o.y + ypx(g, a) * PX },
@@ -1101,9 +1142,10 @@ local function compute_vals(st, g, from_q, to_q, n)
     g.vals[si] = g.vals[si] or {}
     if b then
       local k = desc.own and (g.own_k or 1) or 1
+      local off = desc.own and (g.own_off or 0) or 0
       for q = from_q, to_q do
         local v = sample_value(b, math.min(q * GROUP + GROUP - 1, n), g.panel, mps, desc)
-        g.vals[si][q] = v and v * k
+        g.vals[si][q] = v and (v * k + off)
       end
     end
   end
@@ -1126,6 +1168,20 @@ local function window_max(g, qh, own)
   return max
 end
 
+function PL.window_min(g, qh)
+  local min
+  for si, desc in ipairs(g.descs) do
+    local vals = g.vals[si]
+    if vals and not desc.own then
+      for q = qh - POINTS + 1, qh do
+        local v = vals[q]
+        if v and (not min or v < min) then min = v end
+      end
+    end
+  end
+  return min or 0
+end
+
 local function now_q(st)
   return game.tick / (tps(st) * GROUP)
 end
@@ -1137,6 +1193,7 @@ local function full_draw(player, st, slot, g, n)
   local players = { player }
   local qh = math.floor(n / GROUP)
   g.base = qh - (POINTS - 1)
+  g.own_k, g.own_off = 1, 0
   compute_vals(st, g, qh - POINTS + 1, qh, n)
 
   local raw = window_max(g, qh)
@@ -1144,38 +1201,47 @@ local function full_draw(player, st, slot, g, n)
   local step = nice_step(raw * 1.25 / (g.signed and steps / 2 or steps))
   local count = math.max(1, math.ceil(raw * 1.25 / step))
   g.ymax = step * count
+  g.ymin = nil
+  if g.range and raw > 0 then
+    -- strips: fit the axis to what's in the window, so a slow drift on a big total shows
+    local mn = PL.window_min(g, qh)
+    local span = math.max(raw - mn, raw * 0.04, 4)
+    local rsteps = g.h and 3 or 5
+    step = nice_step(span * 1.3 / rsteps)
+    local ymin = math.max(0, math.floor((mn - span * 0.15) / step) * step)
+    count = math.max(1, math.ceil((raw + span * 0.15 - ymin) / step))
+    g.ymin, g.ymax = ymin, ymin + count * step
+  end
   -- a line on its own scale (no axis): fit its window to 80% of the height
   local own = window_max(g, qh, true)
   if own > 0 then
-    local k = g.ymax * 0.8 / (own / (g.own_k or 1))
-    for si, desc in ipairs(g.descs) do
-      if desc.own and g.vals[si] then
-        local r = k / (g.own_k or 1)
-        for q, v in pairs(g.vals[si]) do g.vals[si][q] = v * r end
-      end
-    end
-    g.own_k = k
+    local lo = g.ymin or 0
+    g.own_k = (g.ymax - lo) * 0.8 / own
+    g.own_off = lo
+    compute_vals(st, g, qh - POINTS + 1, qh, n)
   end
 
-  local x0, x1 = M_LEFT, g.w - M_RIGHT
-  local y0, y1 = M_TOP, GRAPH_H - M_BOTTOM
+  local x0, x1 = gml(g), g.w - M_RIGHT
+  local y0, y1 = M_TOP, gh(g) - gmb(g)
   local function static(t, a, b, obj) g.statics[#g.statics + 1] = { t = t, a = a, b = b, obj = obj } end
   local P = { 0, 0 }
 
   -- Background as a sprite on a low layer: shapes (lines, rectangles) always draw
   -- above sprites, so a rectangle here would hide the line-end icons.
-  static("text", { g.w / 2, GRAPH_H / 2 }, nil,
+  static("text", { g.w / 2, gh(g) / 2 }, nil,
     rendering.draw_sprite { sprite = "pp-white", tint = CLR.GRAPH_BG, target = P, render_layer = "floor",
-      x_scale = g.w / 8, y_scale = GRAPH_H / 8, surface = surface, players = players })
+      x_scale = g.w / 8, y_scale = gh(g) / 8, surface = surface, players = players })
 
   local lo = g.signed and -count or 0
   for i = lo, count do
-    local v = i * step
+    local v = (g.ymin or 0) + i * step
     local y = ypx(g, v)
     static("line", { x0, y }, { x1, y },
       rendering.draw_line { color = (g.signed and i == 0) and CLR.ZERO or CLR.GRID, width = 1, from = P, to = P, surface = surface, players = players })
     static("text", { x0 - 4, y }, nil,
-      rendering.draw_text { text = g.unit == "W" and fmt_power(v) or (axis_label(v) .. (g.unit == "%" and "%" or "")), color = CLR.LABEL, target = P, alignment = "right", vertical_alignment = "middle", scale = 0.8, surface = surface, players = players })
+      rendering.draw_text { text = g.unit == "W" and fmt_power(v)
+        or ((g.range and step < 1000 and v >= 1000) and commas(math.floor(v + 0.5)))   -- fitted strips: "1,550" not two "1.6k"
+        or (axis_label(v) .. (g.unit == "%" and "%" or "")), color = CLR.LABEL, target = P, alignment = "right", vertical_alignment = "middle", scale = 0.8, surface = surface, players = players })
   end
 
   for _, sv in ipairs(g.stages or {}) do
@@ -1196,10 +1262,12 @@ local function full_draw(player, st, slot, g, n)
     local x = x0 + (x1 - x0) * i / 10
     static("line", { x, y0 }, { x, y1 },
       rendering.draw_line { color = CLR.GRID, width = 1, from = P, to = P, surface = surface, players = players })
-    local t = axis * (1 - i / 10)
-    local txt = (t == math.floor(t)) and string.format("%d", t) or string.format("%.1f", t)
-    static("text", { x, y1 + 4 }, nil,
-      rendering.draw_text { text = txt, color = CLR.LABEL, target = P, alignment = "center", vertical_alignment = "top", scale = 0.8, surface = surface, players = players })
+    if not g.no_x then
+      local t = axis * (1 - i / 10)
+      local txt = (t == math.floor(t)) and string.format("%d", t) or string.format("%.1f", t)
+      static("text", { x, y1 + 4 }, nil,
+        rendering.draw_text { text = txt, color = CLR.LABEL, target = P, alignment = "center", vertical_alignment = "top", scale = 0.8, surface = surface, players = players })
+    end
   end
 
   for si in ipairs(g.descs) do
@@ -1208,6 +1276,8 @@ local function full_draw(player, st, slot, g, n)
   end
   create_icons(st, g, surface, players)
   layout_icons(g, o, qh)
+  if g.attacks then PL.draw_marks(st, g, o, qh, surface, players) end
+  if g.brownout then PL.pw_brownout(g, o, qh, surface, players) end
   g.head = n
   g.qhead = qh
   g.dirty = false
@@ -1230,13 +1300,13 @@ local function incremental_draw(player, st, slot, g, n)
       local lim = desc.own and g.ymax * 0.98 or g.ymax
       for q = start, qh do
         local v = vals[q]
-        if v and math.abs(v) > lim then grew = true end
+        if v and (math.abs(v) > lim or (g.ymin and v < g.ymin)) then grew = true end
       end
     end
   end
   if grew then return full_draw(player, st, slot, g, n) end
   g.upd = (g.upd or 0) + 1
-  if g.upd % 15 == 0 and window_max(g, qh) < g.ymax * 0.25 then return full_draw(player, st, slot, g, n) end
+  if g.upd % 15 == 0 and (g.range or window_max(g, qh) < g.ymax * 0.25) then return full_draw(player, st, slot, g, n) end
 
   local surface = graph_surface()
   local players = { player }
@@ -1258,6 +1328,7 @@ local function incremental_draw(player, st, slot, g, n)
         -- move the existing segment instead of recreating it
         obj.from = { world_x(g, o, q - 1), o.y + ypx(g, a) * PX }
         obj.to = { world_x(g, o, q), o.y + ypx(g, b) * PX }
+        if g.descs[si].signcolor then obj.color = PL.sign_color(a, b) end
       else
         if obj and obj.valid then obj.destroy() end
         segs[q] = nil
@@ -1266,6 +1337,8 @@ local function incremental_draw(player, st, slot, g, n)
     end
   end
   layout_icons(g, o, qh)
+  if g.attacks then PL.draw_marks(st, g, o, qh, surface, players) end
+  if g.brownout then PL.pw_brownout(g, o, qh, surface, players, start) end
   g.head = n
   g.qhead = qh
 end
@@ -1278,6 +1351,8 @@ local function apply_hover(st, key)
       g.hover = key
       for si, segs in pairs(g.segs or {}) do
         local color, width = seg_style(g, si)
+        local d0 = g.descs[si]
+        if d0 and d0.pl then segs = {} end   -- totals don't react to row hover (and keep their sign colours)
         for _, obj in pairs(segs) do
           if obj.valid then
             obj.color = color
@@ -1441,7 +1516,7 @@ local function add_fit(player, g)
   if (g.fit and g.fit.valid) or not (g.cam and g.cam.valid) then return end
   local p = g.cam.position
   local px, py = p.x or p[1], p.y or p[2]
-  local hw, hh = g.w * PX / 2, GRAPH_H * PX / 2
+  local hw, hh = g.w * PX / 2, gh(g) * PX / 2
   g.fit = rendering.draw_rectangle {
     color = CLR.FIT, width = 2, filled = false,
     left_top = { px - hw + PX, py - hh + PX }, right_bottom = { px + hw - PX, py + hh - PX },
@@ -1513,21 +1588,22 @@ local function panel_header(parent, st, panel, title, no_flip)
   }
 end
 
-local function add_camera(parent, player, st, slot, panel, width)
+local function add_camera(parent, player, st, slot, panel, width, height, mb)
   width = width or GRAPH_W
+  height = height or GRAPH_H
   local o = graph_origin(player.index, slot)
   local old = st.graphs[slot]
   if old and old.fit and old.fit.valid then old.fit.destroy() end
   local cam = parent.add {
     type = "camera", name = "pp_cam_" .. slot,
-    position = { o.x + width * PX / 2, o.y + GRAPH_H * PX / 2 },
+    position = { o.x + width * PX / 2, o.y + height * PX / 2 },
     surface_index = graph_surface().index,
     zoom = camera_zoom(player, st),
   }
   cam.style.width = width
-  cam.style.height = GRAPH_H
+  cam.style.height = height
   st.graphs[slot] = { cam = cam, w = width, panel = panel, signed = (panel == "net"), descs = {}, dirty = true,
-    statics = {}, segs = {}, vals = {} }
+    statics = {}, segs = {}, vals = {}, h = (height ~= GRAPH_H) and height or nil, mb = mb }
   if st.settings_open then add_fit(player, st.graphs[slot]) end
   return cam
 end
@@ -2138,14 +2214,88 @@ local build_settings  -- defined in the Settings section
 local PW = {}   -- Power tab settings
 PW.SCAN_INTERVAL = 3600      -- rescan networks every 60 s while the tab is open
 PW.POLES_PER_TICK = 400      -- the scan is spread over ticks
-PW.SLOT = 5
 PW.ALL = "__all__"
-PW.MINIMAP = 200
 PW.NUM, PW.SAT, PW.STORE, PW.CHARGE, PW.EMPTY, PW.BTNS = 120, 110, 150, 180, 90, 96
 PW.NAME = TG.ROW_INNER_W - (PW.NUM * 2 + PW.SAT + PW.STORE + PW.CHARGE + PW.EMPTY + PW.BTNS) - 7 * TG.COL_GAP
 PW.FORMAT = 3                -- bump when the saved network data changes shape
 PW.COMPASS = { "E", "SE", "S", "SW", "W", "NW", "N", "NE" }
-PW.CLUSTER_CELL = 32         -- tiles; entities in touching cells form one cluster
+PW.GROUP_CELL = 16           -- tiles; power groups: similar buildings in touching cells
+PW.MIN_W = 50000             -- W at full load; smaller buildings never form power groups
+PW.NO_GROUP = { inserter = true, loader = true, ["loader-1x1"] = true }   -- never form power groups
+PW.ACTIVE_SHARE = 0.1        -- a power group is active when this share of it is working
+PW.NET_ROW_H = 58            -- px: one row of the Power tab's network list (it holds up to four)
+PW.GRAPHS = {                -- the Power tab's three graphs
+  { key = "production", slot = 5, panel = "power", field = 1 },
+  { key = "consumption", slot = 6, panel = "power", field = 2 },
+  { key = "net", slot = 7, panel = "net" },
+}
+PW.GRAPH_LINES = { production = 6, consumption = 8 }   -- building types graphed at most
+PW.DCLICK = 20               -- ticks: two clicks on a group row this close open the map
+PW.PG_BUDGET = 400           -- buildings looked at per tick while the Power tab gathers groups
+PW.PG_TTL = 3600             -- ticks the Power tab's groups are reused
+PW.SHOW = { MIN = 0, MAX = 10000, STEP = 5, DEFAULT = 10 }   -- MW: smallest group shown (gear setting)
+function PW.bound_text(v, bound)
+  if bound == "max" and v <= 0 then return "" end
+  return PW.fmt_min(v)
+end
+
+-- After a cut-off changed: the Power tab's boxes show it and its lists follow.
+function PW.pg_sync(player, st, what)
+  local views = st.power_view and st.power_view.pg
+  local v = views and views[what]
+  if not v then return end
+  for bound, tf in pairs(v.fields or {}) do
+    if tf.valid then
+      tf.text = PW.bound_text(bound == "max" and PW.show_max(player, what) or PW.show_min(player, what), bound)
+    end
+  end
+  PW.pg_fill(player, st)
+end
+
+-- "5", "2.5", "0.25": no trailing zeros.
+function PW.fmt_min(v)
+  local t = string.format("%.2f", v):gsub("0+$", ""):gsub("%.$", "")
+  return t
+end
+
+-- Typed into the gear settings: store it and redraw an open power overlay.
+PW.MIN_SETTING = { producers = "pp-power-min-prod", consumers = "pp-power-min-cons" }
+PW.MAX_SETTING = { producers = "pp-power-max-prod", consumers = "pp-power-max-cons" }
+-- bound "min" or "max"; an empty max means no upper limit (stored as 0)
+function PW.set_min(player, st, what, text, redraw, bound)
+  local names = bound == "max" and PW.MAX_SETTING or PW.MIN_SETTING
+  if not names[what] then return end
+  local v = tonumber(text)
+  if not v then
+    if bound == "max" and (text or ""):gsub("%s", "") == "" then v = 0 else return end
+  end
+  v = math.max(PW.SHOW.MIN, math.min(PW.SHOW.MAX, v))
+  write_setting(player, names[what], v)
+  local m = st.gr_map
+  if redraw and m and m.power and m.ov == what then
+    local surface = game.surfaces[m.surface]
+    local pw = storage.ov_power and storage.ov_power[player.index]
+    if not (pw and pw.surface == m.surface and pw.power) then pw = { power = power_state(st) } end
+    local k = m.ov
+    GR.finish(player, st)
+    if surface then GR.ov_show(player, st, k, surface, GR.ov_power_groups(player, st, pw, surface, k)) end
+  end
+end
+
+function PW.show_max(player, what)   -- 0: no upper limit
+  local v
+  pcall(function() v = player.mod_settings[PW.MAX_SETTING[what] or PW.MAX_SETTING.consumers].value end)
+  if type(v) ~= "number" then v = 0 end
+  return math.max(0, math.min(PW.SHOW.MAX, v))
+end
+
+function PW.show_min(player, what)
+  local v
+  local name = PW.MIN_SETTING[what] or PW.MIN_SETTING.consumers
+  pcall(function() v = player.mod_settings[name].value end)
+  if type(v) ~= "number" then v = PW.SHOW.DEFAULT end
+  return math.max(PW.SHOW.MIN, math.min(PW.SHOW.MAX, v))
+end
 PW.CACHE_TICKS = 12          -- network statistics are read at most once per graph sample
 PW.LIST_INTERVAL = 30        -- ticks between Power list refreshes
 
@@ -2188,6 +2338,7 @@ local function start_power_scan(player, st)
   end
   ps.scan = { poles = poles, i = 1, sub = {}, found = {} }
   ps.scan_started = game.tick
+  ps.scan_where = PW.where(st, player)
 end
 
 -- Entity names that produce / consume on a network, biggest first (from its statistics).
@@ -2266,19 +2417,20 @@ end
 
 -- Actual production / consumption in watts: the network's own statistics over the
 -- last 5 s (same data as vanilla's power window). Cached per tick.
+-- Watts for one building type in an electric network, over the last 5 s.
+-- The statistics hold energy per tick (J), averaged over the time frame: x60 gives watts.
+function PW.flow_w(stats, name, cat)
+  return stats.get_flow_count { name = name, category = cat, precision_index = defines.flow_precision_index.five_seconds, count = false } * 60
+end
+
 local function power_values(n)
   if n.vt and game.tick - n.vt < PW.CACHE_TICKS then return n.vp, n.vd, n.vs, n.ve, n.vc end
   local net = n.net
   local stats = net.statistics
   local idx = defines.flow_precision_index.five_seconds
   local p, d = 0, 0
-  for _, name in ipairs(n.prod_names or {}) do
-    p = p + stats.get_flow_count { name = name, category = "output", precision_index = idx, count = true }
-  end
-  for _, name in ipairs(n.cons_names or {}) do
-    d = d + stats.get_flow_count { name = name, category = "input", precision_index = idx, count = true }
-  end
-  p, d = p / 5, d / 5
+  for _, name in ipairs(n.prod_names or {}) do p = p + PW.flow_w(stats, name, "output") end
+  for _, name in ipairs(n.cons_names or {}) do d = d + PW.flow_w(stats, name, "input") end
   local f = net.flow_last_tick
   local sat = nil
   if d > 0 then
@@ -2295,13 +2447,91 @@ power_sample = function(st, desc)
   local p, d = 0, 0
   for _, n in ipairs(ps.nets) do
     if n.net.valid and (desc.net_key == PW.ALL or n.key == desc.net_key) then
-      local np, nd = power_values(n)
-      p, d = p + np, d + nd
+      if desc.ename then
+        -- one building type
+        pcall(function()
+          local stats = n.net.statistics
+          p = p + PW.flow_w(stats, desc.ename, "output")
+          d = d + PW.flow_w(stats, desc.ename, "input")
+        end)
+      else
+        local np, nd = power_values(n)
+        p, d = p + np, d + nd
+      end
     end
   end
   return { p, d }
 end
 
+
+-- Production vs demand graph (0.3.3): per sample, the selected networks' production
+-- (producers' output) and demand (consumers' input) in watts, read from the game's own
+-- history so the graph is full the moment it opens. Brownouts are shaded red.
+PW.PD_COLORS = { production = { r = 0.95, g = 0.78, b = 0.2 }, demand = { r = 0.35, g = 0.6, b = 1 } }
+PW.BROWNOUT = 1.01   -- demand this much above production counts as a brownout
+
+function PW.read_hist(st, desc, b, n)
+  local ps = st.power
+  if not ps then return end
+  local k
+  if not b.head or n - b.head >= SAMPLES - 2 then k = SAMPLES else k = math.min(SAMPLES, n - b.head + 2) end
+  if b.head == n and b.data[n] then k = 1 end
+  local idx = defines.flow_precision_index[graph_key(st)]
+  local nets = {}
+  for _, nn in ipairs(ps.nets or {}) do
+    if nn.net.valid and (desc.net_key == PW.ALL or nn.key == desc.net_key) then nets[#nets + 1] = nn end
+  end
+  for i = 1, k do
+    local p, d = 0, 0
+    for _, nn in ipairs(nets) do
+      pcall(function()
+        local stats = nn.net.statistics
+        for _, name in ipairs(nn.prod_names or {}) do
+          p = p + stats.get_flow_count { name = name, category = "output", precision_index = idx, sample_index = i, count = false } * 60
+        end
+        for _, name in ipairs(nn.cons_names or {}) do
+          d = d + stats.get_flow_count { name = name, category = "input", precision_index = idx, sample_index = i, count = false } * 60
+        end
+      end)
+    end
+    b.data[n - i + 1] = { p, d }
+  end
+  if b.head then
+    for m = b.head - SAMPLES - SMOOTH - GROUP - k, n - SAMPLES - SMOOTH - GROUP - 1 do b.data[m] = nil end
+  end
+  b.head = n
+end
+
+-- Red fill between the lines wherever demand runs above production.
+function PW.draw_brownout(g, o, qh, surface, players, from_q)
+  g.gaps = g.gaps or {}
+  local first_q = qh - POINTS + 1
+  for q, obj in pairs(g.gaps) do
+    if q < first_q or q >= (from_q or first_q) then
+      if obj.valid then obj.destroy() end
+      g.gaps[q] = nil
+    end
+  end
+  local P, D = g.vals[1], g.vals[2]
+  if not (P and D) then return end
+  for q = math.max(from_q or first_q, first_q + 1), qh do
+    local p0, p1, d0, d1 = P[q - 1], P[q], D[q - 1], D[q]
+    if p0 and p1 and d0 and d1 and (d0 > p0 * PW.BROWNOUT or d1 > p1 * PW.BROWNOUT) then
+      local x0, x1 = world_x(g, o, q - 1), world_x(g, o, q)
+      local function y(v) return o.y + ypx(g, v) * PX end
+      g.gaps[q] = rendering.draw_polygon {
+        color = { r = 0.6, g = 0.1, b = 0.08, a = 0.45 },
+        vertices = {
+          { target = { x0, y(math.max(d0, p0)) } }, { target = { x0, y(p0) } },
+          { target = { x1, y(math.max(d1, p1)) } }, { target = { x1, y(p1) } },
+        },
+        surface = surface, players = players }
+    end
+  end
+end
+
+-- the graph engine is above PW; it reaches these through PL
+PL.pw_read, PL.pw_brownout = PW.read_hist, PW.draw_brownout
 
 local function net_place(player, n)
   if not n.cx then return { "production-plus.net-unknown" } end
@@ -2514,9 +2744,80 @@ local function power_rows(st)
   return rows, idle
 end
 
+-- The Power tab's graphs: the top building types of the selected network (or all), or the
+-- one picked in a group list; the net graph is production minus demand.
+function PW.graphs_refresh(player, st)
+  local ps = power_state(st)
+  local key = ps.sel or PW.ALL
+  local ckey = PW.pg_key(st, player) .. "|" .. tostring(ps.scan_started)
+  local top = { producers = {}, consumers = {} }
+  local now = game.tick
+  local cache = st.pw_top
+  if cache and cache.key == ckey and now - cache.t < 600 then
+    top = cache.top
+  else
+    local sums = { producers = {}, consumers = {} }
+    for _, n in ipairs(ps.nets or {}) do
+      if n.net.valid and (key == PW.ALL or n.key == key) then
+        pcall(function()
+          local stats = n.net.statistics
+          for _, nm in ipairs(n.prod_names or {}) do sums.producers[nm] = (sums.producers[nm] or 0) + PW.flow_w(stats, nm, "output") end
+          for _, nm in ipairs(n.cons_names or {}) do sums.consumers[nm] = (sums.consumers[nm] or 0) + PW.flow_w(stats, nm, "input") end
+        end)
+      end
+    end
+    for what, list in pairs(sums) do
+      local arr = {}
+      for nm, w in pairs(list) do if w > 0 then arr[#arr + 1] = { nm, w } end end
+      table.sort(arr, function(a, b) return a[2] > b[2] end)
+      local max = what == "producers" and PW.GRAPH_LINES.production or PW.GRAPH_LINES.consumption
+      for i = 1, math.min(max, #arr) do top[what][i] = arr[i][1] end
+      table.sort(top[what])
+    end
+    st.pw_top = { key = ckey, t = now, top = top }
+  end
+  -- a building picked in a group list belongs to that planet and network
+  if st.pg_gsel_key ~= PW.pg_key(st, player) then st.pg_gsel, st.pg_gsel_key = nil, PW.pg_key(st, player) end
+  local pick = st.pg_gsel or {}
+  for _, gdef in ipairs(PW.GRAPHS) do
+    local g = st.graphs[gdef.slot]
+    if g then
+      local names, sig
+      if gdef.key == "net" then
+        sig = "pwpd|" .. PW.pg_key(st, player)
+      else
+        local what = gdef.key == "production" and "producers" or "consumers"
+        names = pick[what] and { pick[what] } or top[what]
+        sig = "pw" .. gdef.key .. "|" .. PW.pg_key(st, player) .. "|" .. table.concat(names, ",")
+      end
+      if g.sig ~= sig then
+        local descs = {}
+        if names then
+          for _, nm in ipairs(names) do
+            descs[#descs + 1] = { custom = true, bkey = sig .. "|" .. nm, key = sig .. "|" .. nm, net_key = key, field = gdef.field,
+              ename = nm, sprite = pick_sprite("entity/" .. nm, "item/" .. nm, "utility/questionmark") }
+          end
+        else
+          -- production vs demand, from the networks' own history
+          descs[1] = { custom = true, pwhist = true, pl = true, bkey = sig, key = sig .. "|p", net_key = key, field = 1,
+            color = PW.PD_COLORS.production, sprite = pick_sprite("item/steam-engine", "item/small-electric-pole") }
+          descs[2] = { custom = true, pwhist = true, pl = true, bkey = sig, key = sig .. "|d", net_key = key, field = 2,
+            color = PW.PD_COLORS.demand, sprite = pick_sprite("item/assembling-machine-1", "item/small-lamp", "item/small-electric-pole") }
+        end
+        g.descs, g.sig, g.dirty, g.panel = descs, sig, true, gdef.panel
+        if not names then
+          g.signed = false
+          g.brownout = true
+        end
+      end
+    end
+  end
+end
+
 local function power_refresh(player, st)
   local pv = st.power_view
   if not (pv and pv.table and pv.table.valid) then return end
+  PW.pg_fill(player, st)
   if not pv.idle then
     -- window built by an older version of the mod: rebuild it
     st.power_view = nil
@@ -2527,19 +2828,15 @@ local function power_refresh(player, st)
   if ps.sel and not find_net(ps, ps.sel) and not ps.scan then ps.sel = nil end
   local rows, idle = power_rows(st)
 
-  -- graph: production vs demand of the selected network, or of all networks
-  local g = st.graphs[PW.SLOT]
-  if g then
-    local key = ps.sel or PW.ALL
-    local sig = "power|" .. key
-    if g.sig ~= sig then
-      g.descs = {
-        { custom = true, bkey = sig .. "|p", key = sig .. "|p", net_key = key, field = 1,
-          sprite = pick_sprite("item/steam-engine", "item/solar-panel") },
-        { custom = true, bkey = sig .. "|d", key = sig .. "|d", net_key = key, field = 2,
-          sprite = pick_sprite("item/small-electric-pole", "item/medium-electric-pole") },
-      }
-      g.sig, g.dirty, g.panel = sig, true, "power"
+  PW.graphs_refresh(player, st)
+
+  -- the network list follows the number of networks (one to four rows); the groups take the rest
+  local h = math.max(1, math.min(4, #rows)) * PW.NET_ROW_H + 12
+  if pv.netsp and pv.netsp.valid and pv.nets_h ~= h then
+    pv.nets_h = h
+    pv.netsp.style.height = h
+    for _, v in pairs(pv.pg or {}) do
+      if v.col and v.col.valid then v.col.style.height = pv.rest - h - 12 end
     end
   end
 
@@ -2610,43 +2907,89 @@ end
 -- group them into clusters, outline every cluster for 10 s and centre on one.
 -- Clicking the same button again moves to the next cluster. Runs only on click.
 
-local function find_clusters(player, n, what)
+-- Power groups, in three steps so the Power tab can spread the work over ticks:
+-- PW.grp_find (the buildings), PW.grp_add (one building), PW.grp_finish (the groups).
+-- A group is a block of similar buildings (the same fast-replace group, e.g. assembling
+-- machines 1-3) within PW.GROUP_CELL of each other. Inserters, loaders and buildings under
+-- PW.MIN_W at full load never form groups. Each group knows what it draws now (its working
+-- buildings) and what it could draw (all of them).
+function PW.grp_find(force, n, what)
   local names = {}
   for _, name in ipairs((what == "producers" and n.prod_names or n.cons_names) or {}) do
     if prototypes.entity[name] then names[#names + 1] = name end
   end
-  if #names == 0 or not n.x1 then return {} end
   local surface = game.surfaces[n.surface]
-  local found = surface.find_entities_filtered {
-    area = { { n.x1 - 16, n.y1 - 16 }, { n.x2 + 16, n.y2 + 16 } }, name = names, force = player.force,
+  if #names == 0 or not n.x1 or not surface then return {} end
+  return surface.find_entities_filtered {
+    area = { { n.x1 - 16, n.y1 - 16 }, { n.x2 + 16, n.y2 + 16 } }, name = names, force = force,
   }
-  -- bucket by cell
-  local cells = {}
-  for _, e in ipairs(found) do
-    local id = e.electric_network_id
-    if id and n.subs and n.subs[id] then
-      local bb = e.bounding_box
-      local cx, cy = math.floor(e.position.x / PW.CLUSTER_CELL), math.floor(e.position.y / PW.CLUSTER_CELL)
-      local k = cx .. "," .. cy
-      local c = cells[k]
-      if not c then c = { x = cx, y = cy, list = {}, names = {} }; cells[k] = c end
-      c.list[#c.list + 1] = bb
-      c.names[#c.names + 1] = e.name
-    end
+end
+
+function PW.grp_new(n, what)
+  return { what = what, subs = n.subs or {}, base = {}, cells = {} }
+end
+
+function PW.grp_add(acc, e)
+  if not e.valid then return end
+  local id = e.electric_network_id
+  if not (id and acc.subs[id]) then return end
+  local proto = e.prototype
+  if PW.NO_GROUP[proto.type] or e.name:find("loader", 1, true) then return end
+  local what = acc.what
+  local q = e.quality and e.quality.name or "normal"
+  local bk = e.name .. "/" .. q
+  local w = acc.base[bk]
+  if w == nil then
+    w = 0
+    pcall(function()
+      if what == "producers" then w = (proto.get_max_energy_production(q) or 0) * 60
+      else w = (proto.get_max_energy_usage(q) or 0) * 60 end
+    end)
+    acc.base[bk] = w
   end
-  -- flood-fill touching cells into clusters
+  if w < PW.MIN_W then return end
+  local S = defines.entity_status
+  if what ~= "producers" then
+    local ok, bonus = pcall(function() return e.consumption_bonus end)
+    if ok and bonus then w = w * math.max(0.2, 1 + bonus) end
+  end
+  local now = 0
+  if what == "producers" then
+    local ok, g = pcall(function() return e.energy_generated_last_tick end)
+    if ok and g then now = g * 60
+    elseif e.status == S.working then now = w end
+  elseif e.status == S.working then
+    now = w
+  end
+  local sim = proto.fast_replaceable_group
+  if not sim or sim == "" then sim = e.name end
+  local CELL = PW.GROUP_CELL
+  local cx, cy = math.floor(e.position.x / CELL), math.floor(e.position.y / CELL)
+  local k = sim .. "@" .. cx .. "," .. cy
+  local c = acc.cells[k]
+  if not c then c = { x = cx, y = cy, sim = sim, list = {} }; acc.cells[k] = c end
+  c.list[#c.list + 1] = { bb = e.bounding_box, name = e.name, w = w, now = now }
+end
+
+-- flood-fill touching cells of the same kind into groups
+function PW.grp_finish(acc)
+  local cells = acc.cells
   local clusters, seen = {}, {}
   for k, c in pairs(cells) do
     if not seen[k] then
-      local cl = { count = 0, names = {} }
+      local cl = { count = 0, names = {}, run = 0, pw_now = 0, pw_max = 0, by = {} }
       local stack = { c }
       seen[k] = true
       while #stack > 0 do
         local cur = table.remove(stack)
-        for _, nm in ipairs(cur.names) do cl.names[nm] = (cl.names[nm] or 0) + 1 end
-        for _, bb in ipairs(cur.list) do
+        for _, it in ipairs(cur.list) do
           cl.count = cl.count + 1
-          local lt, rb = bb.left_top, bb.right_bottom
+          cl.names[it.name] = (cl.names[it.name] or 0) + 1
+          cl.by[it.name] = (cl.by[it.name] or 0) + it.w
+          cl.pw_max = cl.pw_max + it.w
+          cl.pw_now = cl.pw_now + it.now
+          if it.now > 0 then cl.run = cl.run + 1 end
+          local lt, rb = it.bb.left_top, it.bb.right_bottom
           if not cl.x1 then
             cl.x1, cl.y1, cl.x2, cl.y2 = lt.x, lt.y, rb.x, rb.y
           else
@@ -2656,7 +2999,7 @@ local function find_clusters(player, n, what)
         end
         for dx = -1, 1 do
           for dy = -1, 1 do
-            local nk = (cur.x + dx) .. "," .. (cur.y + dy)
+            local nk = cur.sim .. "@" .. (cur.x + dx) .. "," .. (cur.y + dy)
             if cells[nk] and not seen[nk] then
               seen[nk] = true
               stack[#stack + 1] = cells[nk]
@@ -2664,15 +3007,18 @@ local function find_clusters(player, n, what)
           end
         end
       end
+      -- idle: fewer than PW.ACTIVE_SHARE of its buildings working
+      cl.idle = cl.run < cl.count * PW.ACTIVE_SHARE
       clusters[#clusters + 1] = cl
     end
   end
-  table.sort(clusters, function(a, b)
-    if a.count ~= b.count then return a.count > b.count end
-    if a.x1 ~= b.x1 then return a.x1 < b.x1 end
-    return a.y1 < b.y1
-  end)
   return clusters
+end
+
+local function find_clusters(player, n, what)
+  local acc = PW.grp_new(n, what)
+  for _, e in ipairs(PW.grp_find(player.force, n, what)) do PW.grp_add(acc, e) end
+  return PW.grp_finish(acc)
 end
 
 local function show_cluster_on_map(player, st, key, what)
@@ -2699,6 +3045,206 @@ local POWER_COLS = {
   { key = "power-empty-in", width = PW.EMPTY },
 }
 
+-- Power tab: producer and consumer groups, gathered a few hundred buildings per tick.
+-- Which groups the tab shows: planet (or all planets) and network. A planet switch makes
+-- them stale at once; a rescan of the same planet only refreshes them in the background.
+function PW.pg_key(st, player)
+  local ps = power_state(st)
+  return PW.where(st, player) .. "|" .. (ps.sel or PW.ALL)
+end
+
+-- The planet the Power tab shows ("all" for every planet).
+function PW.where(st, player)
+  if st.surface == UNIVERSE then return UNIVERSE end
+  return st.surface or (player and player.valid and player.surface and player.surface.name) or ""
+end
+
+function PW.pg_start(player, st)
+  local ps = power_state(st)
+  local tasks = {}
+  for _, n in ipairs(ps.nets or {}) do
+    if n.net and n.net.valid and (not ps.sel or n.key == ps.sel) then
+      for _, what in ipairs({ "producers", "consumers" }) do
+        tasks[#tasks + 1] = { n = n, what = what, i = 0 }
+      end
+    end
+  end
+  local old = st.pg
+  st.pg = { key = PW.pg_key(st, player), gen = ps.scan_started, tasks = tasks, ti = 1, ver = (old and old.ver or 0) + 1,
+    res = old and old.key == PW.pg_key(st, player) and old.res or nil, busy = true }
+end
+
+function PW.pg_step(player, st)
+  local pg = st.pg
+  local gen = power_state(st).scan_started
+  if not pg or pg.key ~= PW.pg_key(st, player) or pg.gen ~= gen or (not pg.busy and game.tick - (pg.t or 0) > PW.PG_TTL) then
+    if st.power_view and st.power_view.pg then PW.pg_start(player, st) end
+    return
+  end
+  if not pg.busy then return end
+  local budget = PW.PG_BUDGET
+  while budget > 0 do
+    local task = pg.tasks[pg.ti]
+    if not task then
+      -- done: label the groups and keep them
+      local res = { producers = {}, consumers = {} }
+      for _, tk in ipairs(pg.tasks) do
+        if tk.acc then
+          local cls = PW.grp_finish(tk.acc)
+          GR.power_label(tk.n, cls, tk.what)
+          for _, cl in ipairs(cls) do cl.surface = tk.n.surface; res[tk.what][#res[tk.what] + 1] = cl end
+        end
+      end
+      pg.res, pg.tasks, pg.busy, pg.t, pg.ver = res, {}, false, game.tick, pg.ver + 1
+      return
+    end
+    if not task.found then
+      if task.n.net.valid then task.found = PW.grp_find(player.force, task.n, task.what) else task.found = {} end
+      task.acc = PW.grp_new(task.n, task.what)
+      budget = budget - 50
+    else
+      local last = math.min(#task.found, task.i + budget)
+      for k = task.i + 1, last do PW.grp_add(task.acc, task.found[k]) end
+      budget = budget - (last - task.i)
+      task.i = last
+      if task.i >= #task.found then
+        task.found = {}
+        task.i = 0
+        pg.ti = pg.ti + 1
+      end
+    end
+  end
+end
+
+function PW.pg_build(f, player, st, height)
+  local row = f.add { type = "flow", direction = "horizontal" }
+  row.style.horizontal_spacing = 8
+  row.style.padding = 4
+  local w = math.floor((TG.TABLE_W - 24) / 2)
+  local out = {}
+  for _, what in ipairs({ "producers", "consumers" }) do
+    local col = row.add { type = "frame", style = "inside_shallow_frame", direction = "vertical" }
+    col.style.width = w
+    col.style.height = height - 12
+    col.style.padding = 6
+    local head = col.add { type = "flow", direction = "horizontal" }
+    head.style.vertical_align = "center"
+    head.add { type = "label", style = "caption_label", caption = { "production-plus.pg-title-" .. what } }
+    local note = head.add { type = "label" }
+    note.style.font_color = CLR.LABEL
+    local push = head.add { type = "empty-widget" }
+    push.style.horizontally_stretchable = true
+    local fields = GR.ov_pmin(head, player, what, nil)
+    local sp = col.add { type = "scroll-pane", vertical_scroll_policy = "auto", horizontal_scroll_policy = "never" }
+    sp.style.horizontally_stretchable = true
+    sp.style.vertically_stretchable = true
+    local t = sp.add { type = "table", column_count = 1 }
+    t.style.vertical_spacing = 2
+    out[what] = { note = note, table = t, fields = fields, w = w, rows = {}, col = col }
+  end
+  return out
+end
+
+function PW.pg_fill(player, st)
+  local pv = st.power_view
+  local views = pv and pv.pg
+  if not views then return end
+  local pg = st.pg
+  local ready = pg and pg.res and pg.key == PW.pg_key(st, player)
+  for _, what in ipairs({ "producers", "consumers" }) do
+    local v = views[what]
+    if v and v.table.valid then
+      local sig = table.concat({ ready and pg.ver or -1, PW.show_min(player, what),
+        PW.show_max(player, what), tostring(st.gr_all) }, "|")
+      if v.sig ~= sig then
+        v.sig = sig
+        local t = v.table
+        t.clear()
+        if not ready then
+          v.note.caption = { "production-plus.pg-scanning" }
+        else
+          local groups = GR.power_pick(player, st, pg.res[what], what, true)
+          v.note.caption = { "production-plus.pg-note", #groups, groups.hidden or 0 }
+          local m = { surface = player.surface.name, power = true }
+          v.rows = {}
+          local sel = st.pg_gsel and st.pg_gsel[what]
+          for i, g in ipairs(groups) do
+            m.surface = g.surface or m.surface
+            local tags = { pp = "pg_pick", what = what, i = i }
+            local on = sel ~= nil and sel == g.main
+            local fr = t.add { type = "frame", style = on and "pp_cell_selected" or "pp_row", tags = tags,
+              tooltip = { "production-plus.pg-row-tooltip" } }
+            fr.style.width = v.w - 36
+            local row = fr.add { type = "flow", direction = "horizontal", tags = tags }
+            row.style.vertical_align = "center"
+            row.style.left_padding = 4
+            local cap = { g.idle and "production-plus.pg-row-idle" or "production-plus.pg-row", g.label or "", g.count or 0,
+              fmt_power(GR.power_of(g)) }
+            local l = row.add { type = "label", caption = cap, tags = tags }
+            l.style.width = v.w - 176
+            local d = row.add { type = "label", caption = GR.dist_caption(player, m, g), tags = tags }
+            d.style.width = 64
+            d.style.horizontal_align = "right"
+            local cb = row.add { type = "checkbox", state = not g.off, tags = { pp = "pg_vis", what = what, i = i, key = PW.gkey(g, what) },
+              tooltip = { "production-plus.pg-vis-tooltip" } }
+            cb.style.right_margin = 4
+            row.add { type = "sprite-button", style = "mini_button", sprite = "utility/map",
+              tags = { pp = "pg_map", what = what, i = i }, tooltip = { "production-plus.pg-map-tooltip" } }
+            v.rows[i] = { frame = fr, name = l, dist = d, main = g.main, idle = g.idle or g.off }
+            PW.pg_paint(v.rows[i], on)
+          end
+          if #groups == 0 then
+            local l = t.add { type = "label", caption = { "production-plus.pg-none" } }
+            l.style.font_color = CLR.LABEL
+          end
+        end
+      end
+    end
+  end
+end
+
+function PW.pg_paint(r, on)
+  if not (r.frame and r.frame.valid) then return end
+  r.frame.style = on and "pp_cell_selected" or "pp_row"
+  r.name.style.font_color = on and CLR.SELECTED_TEXT or (r.idle and CLR.LABEL or CLR.WHITE)
+  r.dist.style.font_color = on and CLR.SELECTED_TEXT or CLR.LABEL
+end
+
+-- Click on a group row: graph that building type alone (again: all); a quick second click opens the map.
+function PW.pg_click(player, st, what, i)
+  local c = st.pg_click
+  if c and c.what == what and c.i == i and game.tick - c.t <= PW.DCLICK then
+    st.pg_click = nil
+    PW.pg_open(player, st, what, i)
+    return
+  end
+  st.pg_click = { what = what, i = i, t = game.tick }
+  local v = st.power_view and st.power_view.pg and st.power_view.pg[what]
+  local r = v and v.rows[i]
+  if not r then return end
+  st.pg_gsel = st.pg_gsel or {}
+  local first = st.pg_gsel[what] ~= r.main
+  st.pg_gsel[what] = first and r.main or nil
+  for _, rr in ipairs(v.rows) do PW.pg_paint(rr, first and rr == r) end
+  PW.graphs_refresh(player, st)
+end
+
+-- Map button on a group row: open the map there, with the overlay stepping through the list.
+function PW.pg_open(player, st, what, i)
+  local pg = st.pg
+  if not (pg and pg.res) then return end
+  local groups = GR.power_pick(player, st, pg.res[what], what, true)
+  local g = groups[i]
+  local surface = g and game.surfaces[g.surface or ""]
+  if not surface then return end
+  pcall(function()
+    player.set_controller { type = defines.controllers.remote, position = { (g.x1 + g.x2) / 2, (g.y1 + g.y2) / 2 }, surface = surface }
+  end)
+  if st.gr_map then GR.finish(player, st) end
+  GR.ov_show(player, st, what, surface, groups)
+  if st.gr_map then GR.pick(player, st, i, "fit") end
+end
+
 local function build_power(parent, player, st)
   local ps = power_state(st)
   local f = parent.add { type = "frame", name = "pp_panel_power", direction = "vertical", style = "inside_deep_frame" }
@@ -2724,24 +3270,19 @@ local function build_power(parent, player, st)
   h.add { type = "sprite-button", style = "tool_button", sprite = pick_sprite("utility/refresh", "utility/reset"),
     tooltip = { "production-plus.power-rescan-tooltip" }, tags = { pp = "power_rescan" } }
 
-  -- graph row: [minimap of the selected network] [graph]
-  local n = ps.sel and find_net(ps, ps.sel)
+  -- graphs: production (per producer type), consumption (per consumer type), net
   local grow = f.add { type = "flow", direction = "horizontal" }
-  grow.style.horizontal_spacing = 0
-  local gw = TG.TABLE_W
-  if n and n.cx then
-    local span = math.max(n.x2 - n.x1, n.y2 - n.y1) + 32
-    local mm = grow.add {
-      type = "minimap", position = { n.cx, n.cy }, surface_index = n.surface,
-      zoom = math.max(0.05, math.min(4, PW.MINIMAP / (span * 1.2))),
-      tags = { pp = "net_map", key = n.key }, tooltip = { "production-plus.net-map-tooltip" },
-    }
-    mm.style.width = PW.MINIMAP
-    mm.style.height = GRAPH_H
-    gw = TG.TABLE_W - PW.MINIMAP
+  grow.style.horizontal_spacing = 4
+  local gw = math.floor((TG.TABLE_W - 8) / 3)
+  for i, panel in ipairs(PW.GRAPHS) do
+    local col = grow.add { type = "flow", direction = "vertical" }
+    col.style.vertical_spacing = 0
+    local cap = col.add { type = "label", caption = { "production-plus.pw-graph-" .. panel.key } }
+    cap.style.font_color = { 1, 0.9, 0.75 }
+    cap.style.left_padding = 6
+    add_camera(col, player, st, panel.slot, panel.panel, gw)
+    st.graphs[panel.slot].unit = "W"
   end
-  add_camera(grow, player, st, PW.SLOT, "power", gw)
-  st.graphs[PW.SLOT].unit = "W"
 
   local header = f.add { type = "flow", direction = "horizontal" }
   header.style.horizontal_spacing = TG.COL_GAP
@@ -2756,14 +3297,26 @@ local function build_power(parent, player, st)
     l.style.font_color = { 0.85, 0.85, 0.85 }
   end
 
+  local rest = TG.TABLE_H - 36 - GRAPH_H - 20 - 32
   local sp = f.add { type = "scroll-pane", style = "pp_table_scroll", vertical_scroll_policy = "auto-and-reserve-space", horizontal_scroll_policy = "never" }
-  sp.style.height = TG.TABLE_H - 36 - GRAPH_H - 32
+  -- the network list is only as tall as its networks (up to four rows); the groups get the rest
+  local shown = 0
+  for _, nn in ipairs(ps.nets or {}) do if nn.net and nn.net.valid then shown = shown + 1 end end
+  local nets_h = math.max(1, math.min(4, shown)) * PW.NET_ROW_H + 12
+  sp.style.height = nets_h
   sp.style.width = TG.TABLE_W
   local t = sp.add { type = "table", column_count = 1 }
   t.style.vertical_spacing = 8
   t.style.horizontally_stretchable = true
   st.power_view = { table = t, rows = {}, status = status, idle = idle, gcap = gcap }
+  -- producer and consumer groups of the selected network (or all), side by side
+  st.power_view.pg = PW.pg_build(f, player, st, rest - nets_h)
+  st.power_view.netsp, st.power_view.rest, st.power_view.nets_h = sp, rest, nets_h
 
+  if ps.scan_where ~= PW.where(st, player) then
+    -- another planet: its networks, not the last planet's
+    ps.nets, ps.scan, ps.sel = {}, nil, nil
+  end
   if not ps.scan and (not next(ps.nets) or not ps.scan_started or game.tick - ps.scan_started > PW.SCAN_INTERVAL) then
     start_power_scan(player, st)
     -- small factories: finish right away so the list isn't empty
@@ -3044,73 +3597,538 @@ function PL.update_summary(player, st)
     l.caption = { "", { "production-plus." .. key }, ": [font=default-bold]", v, "[/font]" }
     if color then l.style.font_color = color end
   end
-  set(sum.e, "emitted", fmt_amount(e))
-  set(sum.a, "absorbed", fmt_amount(a))
+  set(sum.e, "emitted", fmt_amount(e), { 0.9, 0.45, 0.4 })
+  set(sum.a, "absorbed", fmt_amount(a), { 0.45, 0.8, 0.45 })
   set(sum.n, "net", fmt_net(net), math.abs(net) < 0.05 and CLR.WHITE or net > 0 and CLR.COLOR_RED or CLR.COLOR_GREEN)
   set(sum.s, "pollution-on-surface", ok and short(total or 0) or "?")
 end
 
--- Net graph: the whole surface's balance instead of per-source lines. The game only
--- keeps history per source, so the mod sums the last minute of every source every
--- 2 seconds while the tab is open; the graph fills in from when it's opened.
+-- Net graph (Columns view): the whole surface's balance. The game only keeps history
+-- per source, so the totals are summed from every source's samples (PL.read_tot);
+-- the graph has full history from the moment it opens.
 PL.EVERY = 120
 
 function PL.update_totals(player, st, stats)
   st.pl_tot_t = game.tick
-  local sc = SCALE_BY_KEY.one_minute
-  local e, a, sp = 0, 0, 0
-  local sp_name
-  for _, r in ipairs(st.raw_list or {}) do
-    local proto = prototypes.entity[r.name]
-    local spawner = proto and proto.type == "unit-spawner"
-    for _, s in ipairs(stats) do
-      e = e + read_count(s, r.name, "input", sc)
-      local out = read_count(s, r.name, "output", sc)
-      a = a + out
-      if spawner then sp = sp + out end
-    end
-    if spawner and not sp_name then sp_name = r.name end
-  end
   local surface = resolve_surface(player, st) or player.surface
-  local ok, total = pcall(function() return surface.get_total_pollution() end)
-  st.pl_tot = { e, a, e - a, ok and total or 0, sp }
-  -- the spawner line appears once spawners on this surface have absorbed anything
-  if sp_name then st.pl_sp = sp_name elseif st.pl_sp_surface ~= surface.name then st.pl_sp = nil end
-  st.pl_sp_surface = surface.name
-  st.pl_surface = surface.name
+  if st.pl_surface ~= surface.name then
+    st.pl_surface = surface.name
+    for _, g in pairs(st.graphs or {}) do if g.panel == "net" then g.sig = nil end end
+  end
 end
 
-function PL.sample(st, desc)
-  return st.pl_tot
+function PL.sample(st, desc) return nil end
+
+function PL.sign_color(a, b)
+  local m = (a or 0) + (b or 0)
+  if m > 1e-6 then return { r = 0.95, g = 0.38, b = 0.32 } end
+  if m < -1e-6 then return { r = 0.38, g = 0.85, b = 0.38 } end
+  return { r = 0.7, g = 0.7, b = 0.7 }
+end
+
+function PL.cloud_sprite(surface)
+  local pollutant = "pollution"
+  pcall(function() if surface and surface.pollutant_type then pollutant = surface.pollutant_type.name end end)
+  return pick_sprite("airborne-pollutant/" .. pollutant, "airborne-pollutant/pollution", "utility/questionmark"), pollutant
+end
+
+function PL.totdesc(sname, field, extra)
+  local t = { pltot = true, pl = true, surface = sname, bkey = "pltot|" .. sname, key = "pltot|" .. sname .. "|" .. (field or 0), field = field }
+  for k, v in pairs(extra or {}) do t[k] = v end
+  return t
 end
 
 function PL.descs(st, g)
-  local pollutant = "pollution"
-  pcall(function()
-    local surface = game.surfaces[st.pl_surface or ""] or nil
-    if surface and surface.pollutant_type then pollutant = surface.pollutant_type.name end
-  end)
-  local sig = "pl-totals3|" .. pollutant .. "|" .. tostring(st.pl_sp)
+  local sname = st.pl_surface
+  if not sname then return end
+  local sig = "pl-net4|" .. sname
   if g.sig == sig then return end
-  local cloud = pick_sprite("airborne-pollutant/" .. pollutant, "airborne-pollutant/pollution", "utility/questionmark")
-  local function d(field, key, sprite, color, extra)
-    local t = { custom = true, pl = true, bkey = "pl|" .. key, key = "pl|" .. key, field = field, sprite = sprite, color = color }
-    for k, v in pairs(extra or {}) do t[k] = v end
-    return t
-  end
+  local cloud = PL.cloud_sprite(game.surfaces[sname])
   g.descs = {
-    d(1, "emitted", cloud, { r = 0.9, g = 0.35, b = 0.29 }),
-    d(2, "absorbed", pick_sprite("entity/tree-01", "item/wood", "utility/questionmark"), { r = 0.35, g = 0.78, b = 0.35 }),
-    d(4, "surface", cloud, { r = 0.78, g = 0.42, b = 0.35 },
-      { own = true, dash = true, icon_scale = 0.75, icon_tint = { r = 0.6, g = 0.6, b = 0.6, a = 0.6 } }),
+    PL.totdesc(sname, 1, { sprite = pick_sprite("virtual-signal/up-arrow", "utility/questionmark"), color = { r = 0.55, g = 0.25, b = 0.22 },
+      icon_scale = 0.7, icon_tint = { r = 0.9, g = 0.4, b = 0.35 } }),
+    PL.totdesc(sname, 2, { sprite = pick_sprite("virtual-signal/down-arrow", "utility/questionmark"), color = { r = 0.22, g = 0.5, b = 0.24 },
+      icon_scale = 0.7, icon_tint = { r = 0.4, g = 0.8, b = 0.4 } }),
+    PL.totdesc(sname, 3, { sprite = cloud, color = { r = 0.9, g = 0.9, b = 0.9 }, signcolor = true, thick = true }),
   }
-  if st.pl_sp then
-    -- what spawners absorb: this is what sends attacks your way
-    g.descs[#g.descs + 1] = d(5, "spawners", pick_sprite("entity/" .. st.pl_sp, "entity/biter-spawner", "utility/questionmark"),
-      { r = 0.66, g = 0.45, b = 0.95 })
-  end
   g.sig, g.dirty, g.panel = sig, true, "net"
-  g.signed = false
+  g.signed = true
+end
+
+-- Every source on this surface that moved any pollution in the current time range.
+function PL.names(stats, idx, b)
+  local names, sp = {}, b.sp or {}
+  b.sp = sp
+  local seen = {}
+  for _, s in ipairs(stats) do
+    for _, set in ipairs({ s.input_counts, s.output_counts }) do
+      for name in pairs(set) do
+        if not seen[name] then
+          seen[name] = true
+          local moved = 0
+          pcall(function()
+            moved = s.get_flow_count { name = name, category = "input", precision_index = idx, count = true }
+              + s.get_flow_count { name = name, category = "output", precision_index = idx, count = true }
+          end)
+          if moved > 0 then
+            names[#names + 1] = name
+            if sp[name] == nil then
+              local proto = prototypes.entity[name]
+              sp[name] = proto and proto.type == "unit-spawner" or false
+            end
+          end
+        end
+      end
+    end
+  end
+  return names
+end
+
+-- Totals buffer: per sample { emitted, absorbed, net, absorbed by spawners } (counts).
+function PL.read_tot(st, stats, b, n)
+  local k
+  if not b.head or n - b.head >= SAMPLES - 2 then k = SAMPLES else k = math.min(SAMPLES, n - b.head + 2) end
+  if b.head == n and b.data[n] then k = math.min(k, 1) end
+  local idx = defines.flow_precision_index[graph_key(st)]
+  if k == SAMPLES or not b.names or n % 30 == 0 then b.names = PL.names(stats, idx, b) end
+  local sp = b.sp
+  for i = 1, k do
+    local e, a, ab = 0, 0, 0
+    for _, s in ipairs(stats) do
+      for _, name in ipairs(b.names) do
+        e = e + s.get_flow_count { name = name, category = "input", precision_index = idx, sample_index = i, count = true }
+        local o = s.get_flow_count { name = name, category = "output", precision_index = idx, sample_index = i, count = true }
+        a = a + o
+        if sp[name] then ab = ab + o end
+      end
+    end
+    b.data[n - i + 1] = { e, a, e - a, ab }
+  end
+  if b.head then
+    for m = b.head - SAMPLES - SMOOTH - GROUP - k, n - SAMPLES - SMOOTH - GROUP - 1 do b.data[m] = nil end
+  end
+  b.head = n
+end
+
+---------------------------------------------------------------------------
+-- Cloud history (0.3.2): what the game doesn't keep. Every 2 s the mod records,
+-- per planet with a pollutant: pollution on the surface, how many chunks the cloud
+-- covers, and how many spawners sit in it. Cloud size comes from a background pass
+-- over the surface's chunks (a few hundred per tick). Enemy groups that set off
+-- are logged too. Before recording starts, "on surface" is estimated backwards
+-- from today's total and the game's per-source statistics.
+---------------------------------------------------------------------------
+
+PL.CHUNKS_PER_TICK = 240
+PL.SPAWNER_COST = 6        -- a polluted chunk also counts its spawners: weigh it as this many chunks
+PL.PASS_GAP = 600          -- ticks between the end of one cloud pass and the next
+PL.ATTACKS_KEEP = 3000
+PL.STRIP = { H = 92, LAST_H = 116, LABEL_W = 230 }
+
+function PL.pack(x, y) return (x + 32768) * 65536 + (y + 32768) end
+function PL.unpack(v) local x = math.floor(v / 65536); return x - 32768, v - x * 65536 - 32768 end
+
+function PL.tracked(surface)
+  return surface and surface.valid and surface.name ~= GRAPH_SURFACE and not surface.platform and PL.relevant(surface)
+end
+
+function PL.cstate(surface)
+  storage.plc = storage.plc or {}
+  local c = storage.plc[surface.name]
+  if not c then
+    c = { i = 1, n = 0, ins = 0, next_t = 0 }
+    storage.plc[surface.name] = c
+  end
+  if not c.list then
+    -- one-off: every generated chunk, packed; kept up to date by on_chunk_generated
+    local list = {}
+    for ch in surface.get_chunks() do list[#list + 1] = PL.pack(ch.x, ch.y) end
+    c.list, c.i, c.n, c.ins = list, 1, 0, 0
+  end
+  return c
+end
+
+function PL.spawner_total(surface, c)
+  if c.sp_t and game.tick - c.sp_t < 18000 then return c.sp_total end
+  local n = 0
+  pcall(function() n = surface.count_entities_filtered { type = "unit-spawner" } end)
+  c.sp_total, c.sp_t = n, game.tick
+  return n
+end
+
+function PL.bg(tick)
+  local budget = PL.CHUNKS_PER_TICK
+  for _, surface in pairs(game.surfaces) do
+    if budget <= 0 then return end
+    if PL.tracked(surface) then
+      local c = PL.cstate(surface)
+      if tick >= c.next_t then
+        local list = c.list
+        while budget > 0 and c.i <= #list do
+          local cx, cy = PL.unpack(list[c.i])
+          c.i = c.i + 1
+          budget = budget - 1
+          local p = 0
+          pcall(function() p = surface.get_pollution({ cx * 32 + 16, cy * 32 + 16 }) end)
+          if p > 0 then
+            c.n = c.n + 1
+            budget = budget - PL.SPAWNER_COST
+            local k = 0
+            pcall(function()
+              k = surface.count_entities_filtered { area = { { cx * 32, cy * 32 }, { cx * 32 + 32, cy * 32 + 32 } }, type = "unit-spawner" }
+            end)
+            c.ins = c.ins + k
+          end
+        end
+        if c.i > #list then
+          c.cloud, c.inside, c.done_t = c.n, c.ins, tick
+          PL.spawner_total(surface, c)
+          c.i, c.n, c.ins = 1, 0, 0
+          c.next_t = tick + PL.PASS_GAP
+          c.first_t = c.first_t or tick
+        end
+      end
+    end
+  end
+end
+
+function PL.chunk_generated(e)
+  local c = storage.plc and e.surface and e.surface.valid and storage.plc[e.surface.name]
+  if c and c.list then c.list[#c.list + 1] = PL.pack(e.position.x, e.position.y) end
+end
+
+function PL.chunk_deleted(e)
+  local s = game.get_surface(e.surface_index)
+  local c = s and storage.plc and storage.plc[s.name]
+  if c then c.list = nil end
+end
+
+-- Recorded every EV.EVERY ticks, on the same scales as evolution.
+function PL.record(tick)
+  storage.plh = storage.plh or {}
+  for _, s in pairs(game.surfaces) do
+    if PL.tracked(s) then
+      local ok, total = pcall(function() return s.get_total_pollution() end)
+      local c = storage.plc and storage.plc[s.name]
+      local rec = storage.plh[s.name]
+      if ok and total and (total > 0 or rec) then
+        if not rec then rec = { since = tick }; storage.plh[s.name] = rec end
+        local v = { total, c and c.cloud, c and c.inside }
+        for _, key in ipairs(EV.SCALES) do
+          local t = TICKS_PER_SAMPLE[key]
+          if tick % t == 0 then
+            local ring = rec[key]
+            if not ring then ring = {}; rec[key] = ring end
+            local n = tick / t
+            ring[n] = v
+            ring[n - EV.KEEP] = nil
+          end
+        end
+      end
+    end
+  end
+end
+
+function PL.group_set_off(e)
+  local g = e.group
+  if not (g and g.valid) then return end
+  local surface, pos, n, force
+  pcall(function() surface, pos, force = g.surface, g.position, g.force end)
+  if not (surface and pos and PL.tracked(surface)) then return end
+  if force and #force.players > 0 then return end
+  pcall(function() n = #g.members end)
+  storage.pla = storage.pla or {}
+  local list = storage.pla[surface.name]
+  if not list then list = {}; storage.pla[surface.name] = list end
+  list[#list + 1] = { t = game.tick, x = pos.x, y = pos.y, n = n or 0 }
+  if #list > PL.ATTACKS_KEEP then table.remove(list, 1) end
+end
+
+-- Recorded / estimated history for one strip.
+function PL.read_hist(st, stats, desc, b, n)
+  local rec = storage.plh and storage.plh[desc.surface]
+  local ring = rec and rec[graph_key(st)]
+  local lo = n - SAMPLES - SMOOTH - GROUP
+  b.data = {}
+  b.head = n
+  if desc.what == "cloud" then
+    for m = lo, n do
+      local v = ring and ring[m]
+      if v and v[2] then b.data[m] = { v[2], v[3] } end
+    end
+    b.first = nil
+    for m = lo, n do if b.data[m] then b.first = m break end end
+    return
+  end
+  -- on surface: recorded where we have it, estimated before that
+  local first
+  for m = lo, n do
+    local v = ring and ring[m]
+    if v then
+      b.data[m] = { v[1], nil }
+      first = first or m
+    end
+  end
+  b.first = first
+  local S, start = nil, first
+  if first then S = ring[first][1] else
+    local surface = game.surfaces[desc.surface]
+    pcall(function() S = surface.get_total_pollution() end)
+    start = n
+  end
+  if not S then return end
+  local td = PL.totdesc(desc.surface)
+  read_buffer(st, stats, td, n)
+  local tb = buffers(st)[td.bkey]
+  local d0 = b.data[start] or {}
+  d0[2] = S
+  b.data[start] = d0
+  b.est = false
+  for m = start - 1, lo, -1 do
+    local d = tb and tb.data[m + 1]
+    if not d then break end
+    S = math.max(0, S - d[3])
+    b.data[m] = { nil, S }
+    b.est = true
+  end
+end
+
+function PL.draw_marks(st, g, o, qh, surface, players)
+  local list = storage.pla and storage.pla[g.attacks]
+  g.marks = g.marks or {}
+  local per = tps(st) * GROUP
+  local first_q = qh - POINTS + 1
+  -- drop marks that scrolled off
+  for t, mk in pairs(g.marks) do
+    if t / per < first_q then
+      for _, obj in ipairs(mk) do if obj.valid then obj.destroy() end end
+      g.marks[t] = nil
+    end
+  end
+  if not list then return end
+  local y0, y1 = M_TOP, gh(g) - gmb(g)
+  for i = #list, 1, -1 do
+    local a = list[i]
+    local q = a.t / per
+    if q < first_q then break end
+    if not g.marks[a.t] and q <= qh + 1 then
+      local x = world_x(g, o, q)
+      local line = rendering.draw_line { color = { r = 0.6, g = 0.18, b = 0.16, a = 0.6 }, width = 1,
+        from = { x, o.y + y0 * PX }, to = { x, o.y + y1 * PX }, surface = surface, players = players }
+      local dot = rendering.draw_circle { color = { r = 0.95, g = 0.3, b = 0.28 }, radius = 3.5 * PX, filled = true,
+        target = { x, o.y + (y0 + 4) * PX }, surface = surface, players = players }
+      g.marks[a.t] = { line, dot }
+    end
+  end
+end
+
+-- How much pollution one attacker costs to send, averaged over what the spawners
+-- here make at the current evolution.
+function PL.cost(surface, pollutant)
+  storage.pl_cost = storage.pl_cost or {}
+  local c = storage.pl_cost[surface.name]
+  if c and game.tick - c.t < 3600 then return c.v end
+  local e = EV.read(surface) or 0
+  local sum, wsum = 0, 0
+  local spawners = {}
+  pcall(function() spawners = prototypes.get_entity_filtered { { filter = "type", type = "unit-spawner" } } end)
+  for _, sp in pairs(spawners) do
+    for _, ru in ipairs(sp.result_units or {}) do
+      local pts = {}
+      for _, pt in ipairs(ru.spawn_points or {}) do pts[#pts + 1] = { evolution_factor = EV.pev(pt), weight = EV.pw(pt) } end
+      local w = EV.weight(pts, e)
+      local up = prototypes.entity[ru.unit]
+      local cost
+      pcall(function()
+        local t = up.absorptions_to_join_attack
+        cost = t and t[pollutant]
+      end)
+      if not cost then pcall(function() cost = up.pollution_to_join_attack end) end
+      if w > 0 and cost and cost > 0 then sum, wsum = sum + w * cost, wsum + w end
+    end
+  end
+  local v = wsum > 0 and sum / wsum or nil
+  storage.pl_cost[surface.name] = { t = game.tick, v = v }
+  return v
+end
+
+-- Table view graph: three strips on one time axis.
+function PL.strips_build(f, player, st, surface)
+  local W = TG.TABLE_W - PL.STRIP.LABEL_W - 16
+  local v = { strips = {} }
+  local defs = {
+    { slot = 4, key = "surface" }, { slot = 5, key = "cloud" }, { slot = 6, key = "spawners", last = true },
+  }
+  for _, d in ipairs(defs) do
+    local row = f.add { type = "flow", direction = "horizontal" }
+    row.style.horizontal_spacing = 0
+    row.style.vertical_align = "top"
+    local h = d.last and PL.STRIP.LAST_H or PL.STRIP.H
+    local lab = row.add { type = "flow", direction = "vertical" }
+    lab.style.width = PL.STRIP.LABEL_W
+    lab.style.height = h
+    lab.style.vertical_spacing = 0
+    lab.style.padding = { 4, 8, 0, 14 }
+    local s = { name = lab.add { type = "label", caption = { "production-plus.ph-" .. d.key }, tooltip = { "production-plus.ph-" .. d.key .. "-tooltip" } } }
+    s.name.style.font_color = { 0.75, 0.75, 0.75 }
+    s.val = lab.add { type = "label", style = "caption_label", caption = "…" }
+    if d.key == "cloud" then
+      local fl = lab.add { type = "flow", direction = "horizontal" }
+      fl.style.horizontal_spacing = 8
+      s.name2 = fl.add { type = "label", caption = { "production-plus.ph-inside" }, tooltip = { "production-plus.pt-inside-tooltip" } }
+      s.name2.style.font_color = { 0.75, 0.75, 0.75 }
+      s.val2 = fl.add { type = "label", style = "caption_label", caption = "…" }
+    end
+    s.sub = lab.add { type = "label", caption = "" }
+    s.sub.style.font_color = { 0.6, 0.6, 0.6 }
+    if d.key == "spawners" then
+      local fl = lab.add { type = "flow", direction = "horizontal" }
+      fl.style.vertical_align = "center"
+      fl.style.top_margin = 2
+      s.last = fl.add { type = "label", caption = "" }
+      s.last.style.font_color = { 0.75, 0.75, 0.75 }
+      s.go = fl.add { type = "sprite-button", style = "tool_button", sprite = pick_sprite("utility/map", "utility/search_icon", "utility/questionmark"),
+        tooltip = { "production-plus.ph-last-tooltip" }, tags = { pp = "ph_attack" } }
+      s.go.style.size = 24
+      s.go.visible = false
+    end
+    add_camera(row, player, st, d.slot, "pl-" .. d.key, W, h, (not d.last) and 6 or nil)
+    local g = st.graphs[d.slot]
+    g.no_x = not d.last
+    g.range = not d.last
+    v.strips[d.key] = s
+  end
+  st.ph_view = v
+  PL.strip_descs(st, surface.name)
+end
+
+function PL.strip_descs(st, sname)
+  local cloud, pollutant = PL.cloud_sprite(game.surfaces[sname])
+  local g1, g2, g3 = st.graphs[4], st.graphs[5], st.graphs[6]
+  if g1 then
+    g1.signed = false
+    g1.descs = {
+      { custom = true, ph = true, pl = true, raw = true, what = "surface", surface = sname, bkey = "ph|surface|" .. sname, key = "ph-est", field = 2,
+        color = { r = 0.75, g = 0.5, b = 0.25 }, dash = true, sprite = cloud },
+      { custom = true, ph = true, pl = true, raw = true, what = "surface", surface = sname, bkey = "ph|surface|" .. sname, key = "ph-rec", field = 1,
+        color = { r = 0.95, g = 0.65, b = 0.25 }, sprite = cloud },
+    }
+    g1.sig, g1.dirty = "ph1|" .. sname, true
+  end
+  if g2 then
+    g2.signed = false
+    g2.descs = {
+      { custom = true, ph = true, pl = true, raw = true, what = "cloud", surface = sname, bkey = "ph|cloud|" .. sname, key = "ph-cloud", field = 1,
+        color = { r = 0.55, g = 0.5, b = 0.9 }, sprite = cloud },
+      { custom = true, ph = true, pl = true, raw = true, what = "cloud", surface = sname, bkey = "ph|cloud|" .. sname, key = "ph-inside", field = 2,
+        color = { r = 0.95, g = 0.3, b = 0.28 }, own = true, sprite = pick_sprite("entity/biter-spawner", "utility/questionmark") },
+    }
+    g2.sig, g2.dirty = "ph2|" .. sname, true
+  end
+  if g3 then
+    g3.signed = false
+    g3.attacks = sname
+    g3.descs = {
+      PL.totdesc(sname, 4, { color = { r = 0.85, g = 0.4, b = 0.25 }, sprite = pick_sprite("entity/biter-spawner", "utility/questionmark") }),
+    }
+    g3.sig, g3.dirty, g3.panel = "ph3|" .. sname, true, "pl-spawners"
+  end
+end
+
+function PL.ago(ticks)
+  local m = math.floor(ticks / 3600)
+  if m < 1 then return { "production-plus.ph-ago-now" } end
+  if m < 120 then return { "production-plus.ph-ago-m", m } end
+  return { "production-plus.ph-ago-h", math.floor(m / 60) }
+end
+
+-- Left-hand labels and the one-line assessment. E/A/net/sp in /m from the sources list.
+function PL.strips_refresh(player, st, surface, E, A, sp_abs, data)
+  local v = st.ph_view
+  if not (v and v.strips and v.strips.surface.val.valid) then return end
+  if v.surface ~= surface.name then
+    v.surface = surface.name
+    PL.strip_descs(st, surface.name)
+  end
+  local S = v.strips
+  local net = E - A
+  local bufs = buffers(st)
+  local ok, total = pcall(function() return surface.get_total_pollution() end)
+  S.surface.val.caption = ok and short(total or 0) or "?"
+  local hb = bufs["ph|surface|" .. surface.name]
+  S.surface.sub.caption = (hb and hb.est) and { "production-plus.ph-estimated" } or ""
+
+  local c = storage.plc and storage.plc[surface.name]
+  if c and c.cloud then
+    S.cloud.val.caption = { "production-plus.ph-chunks", PT.int(c.cloud) }
+    local tot = c.sp_total or 0
+    S.cloud.val2.caption = { "production-plus.pt-inside-n", c.inside, tot }
+    S.cloud.val2.style.font_color = c.inside > 0 and CLR.COLOR_RED or CLR.COLOR_GREEN
+  else
+    S.cloud.val.caption = { "production-plus.ph-measuring" }
+    S.cloud.val2.caption = "…"
+  end
+  local rec = storage.plh and storage.plh[surface.name]
+  local cb = bufs["ph|cloud|" .. surface.name]
+  local lo = math.floor(game.tick / tps(st)) - SAMPLES
+  if rec and rec.since and (not cb or not cb.first or cb.first > lo) then
+    S.cloud.sub.caption = { "production-plus.ph-recording", PL.ago(game.tick - rec.since) }
+  else
+    S.cloud.sub.caption = ""
+  end
+
+  S.spawners.val.caption = fmt_amount(sp_abs)
+  S.spawners.val.style.font_color = sp_abs > 0.05 and CLR.COLOR_RED or CLR.WHITE
+  local _, pollutant = PL.cloud_sprite(surface)
+  local cost = PL.cost(surface, pollutant)
+  local biters = (cost and sp_abs > 0.05) and sp_abs / cost or nil
+  S.spawners.sub.caption = biters and { "production-plus.ph-biters", string.format(biters >= 10 and "%.0f" or "%.1f", biters) } or ""
+  local list = storage.pla and storage.pla[surface.name]
+  local last = list and list[#list]
+  local hour = 0
+  if list then
+    for i = #list, 1, -1 do
+      if game.tick - list[i].t > 216000 then break end
+      hour = hour + 1
+    end
+  end
+  if last then
+    S.spawners.last.caption = { "production-plus.ph-last", PL.ago(game.tick - last.t) }
+    S.spawners.go.visible = true
+    S.spawners.go.tags = { pp = "ph_attack", x = last.x, y = last.y, s = surface.name }
+  else
+    S.spawners.last.caption = { "production-plus.ph-last-none" }
+    S.spawners.go.visible = false
+  end
+
+  -- assessment
+  local parts, sev = {}, 0
+  local function add(p) if #parts < 5 then parts[#parts + 1] = p end end
+  if net > 0.5 then add({ "production-plus.ph-a-growing", fmt_net(net) }); sev = math.max(sev, 1)
+  elseif net < -0.5 then add({ "production-plus.ph-a-shrinking", fmt_net(net) })
+  else add({ "production-plus.ph-a-stable" }) end
+  local inside = c and c.inside
+  if inside == nil and data then inside = #data.in_cloud end
+  if inside and inside > 0 then add({ "production-plus.ph-a-nests", inside }); sev = math.max(sev, 1)
+  elseif inside == 0 then add({ "production-plus.ph-a-outside" }) end
+  if data and data.near then
+    add({ "production-plus.ph-a-next", data.near.r, PT.compass(data.near.dx, data.near.dy) })
+    if data.near.r <= 2 and net > 0 then sev = math.max(sev, 1) end
+  end
+  if sp_abs > 0.05 then
+    add(biters and { "production-plus.ph-a-pressure", string.format(biters >= 10 and "%.0f" or "%.1f", biters) } or { "production-plus.ph-a-pressure-raw" })
+    if net > 0 then sev = 2 end
+  else
+    add({ "production-plus.ph-a-quiet" })
+  end
+  if hour > 0 then add({ "production-plus.ph-a-groups", hour }); sev = 2 end
+  local cap = { "" }
+  for i, p in ipairs(parts) do
+    if i > 1 then cap[#cap + 1] = "  ·  " end
+    cap[#cap + 1] = p
+  end
+  v.assess.caption = cap
+  v.assess.style.font_color = sev == 2 and CLR.COLOR_RED or sev == 1 and { 1, 0.8, 0.35 } or CLR.COLOR_GREEN
 end
 
 -- Pollution sources aren't in the startup translation list (that's items and fluids):
@@ -3685,11 +4703,14 @@ function PT.build(parent, player, st)
   h.style.padding = { 4, 8, 4, 12 }
   h.style.height = 36
   h.style.vertical_align = "center"
-  h.add { type = "label", style = "caption_label", caption = { "production-plus.net" } }
-  add_camera(f, player, st, 4, "net", TG.TABLE_W)
+  h.style.horizontal_spacing = 16
+  h.add { type = "label", style = "caption_label", caption = { "production-plus.ph-title" } }
+  local assess = h.add { type = "label", caption = "…", tooltip = { "production-plus.ph-assess-tooltip" } }
+  PL.strips_build(f, player, st, surface)
+  st.ph_view.assess = assess
 
   local sp = f.add { type = "scroll-pane", style = "pp_table_scroll", vertical_scroll_policy = "auto-and-reserve-space", horizontal_scroll_policy = "never" }
-  sp.style.height = TG.TABLE_H - 36 - 200
+  sp.style.height = TG.TABLE_H - 36 - 2 * PL.STRIP.H - PL.STRIP.LAST_H - 4
   sp.style.width = TG.TABLE_W
   local body = sp.add { type = "flow", direction = "vertical" }
   body.style.vertical_spacing = 6
@@ -3783,8 +4804,6 @@ end
 function PT.refresh(player, st)
   local v = st.pt_view
   if not (v and v.src and v.src.valid) then return end
-  local g = st.graphs[4]
-  if g then PL.descs(st, g) end
   local surface = resolve_surface(player, st) or player.surface
   local force = player.force
   local data = PS.get(force, surface)
@@ -3838,6 +4857,7 @@ function PT.refresh(player, st)
   end
   ec.absorbed.caption = fmt_amount(spawn_abs)
   ec.absorbed.style.font_color = spawn_abs > 0.05 and CLR.COLOR_RED or CLR.WHITE
+  PL.strips_refresh(player, st, surface, E, A, spawn_abs, data)
 
   -- sources: emitters (sortable), then what absorbs it
   local srt = PT.sort_state(st, "src")
@@ -5227,13 +6247,14 @@ script.on_event("pp-wheel-out", function(e) EV.wheel(e, -1) end)
 ---------------------------------------------------------------------------
 GR.W, GR.W_SEL = 4, 8          -- box widths in the world view (map pixels, 32 per tile)
 GR.WM, GR.WM_SEL = 16, 32       -- bolder on the map: half a tile, and a full tile when selected
-GR.FILL, GR.FILL_SEL = 0.07, 0.12   -- see-through fill on the map (alpha)
+GR.FILL, GR.FILL_SEL = 0.16, 0.24   -- see-through fill on the map (alpha)
 
 -- Colours are premultiplied: scale rgb by alpha.
 function GR.tint(c, a)
   return { (c[1] or c.r) * a, (c[2] or c.g) * a, (c[3] or c.b) * a, a }
 end
 GR.YELLOW = { 1, 0.85, 0 }
+GR.IDLE = { 0.7, 0.7, 0.66 }   -- idle power groups (dashed)
 
 function GR.clear(st)
   EV.kill(st.gr_draw)
@@ -5285,10 +6306,25 @@ function GR.draw(player, st)
   local n = #m.groups
   for i, g in ipairs(m.groups) do
     local sel = i == m.cur
-    local color = sel and GR.YELLOW or m.color
-    for _, mode in ipairs({ "game", "chart" }) do
+    local color = sel and GR.YELLOW or (g.idle and GR.IDLE or m.color)
+    for _, mode in ipairs((g.only_sel and not sel) and {} or { "game", "chart" }) do
       pcall(function()
-        if g.x1 then
+        if g.x1 and g.idle then
+          -- idle power group: dashed outline, same see-through fill
+          local w = mode == "chart" and (sel and GR.WM_SEL or GR.WM) or (sel and GR.W_SEL or GR.W)
+          if mode == "chart" then
+            out[#out + 1] = rendering.draw_rectangle { color = GR.tint(color, sel and GR.FILL_SEL or GR.FILL), filled = true,
+              left_top = { g.x1 - 1, g.y1 - 1 }, right_bottom = { g.x2 + 1, g.y2 + 1 },
+              surface = surface, players = { player }, render_mode = mode }
+          end
+          local c = { { g.x1 - 1, g.y1 - 1 }, { g.x2 + 1, g.y1 - 1 }, { g.x2 + 1, g.y2 + 1 }, { g.x1 - 1, g.y2 + 1 } }
+          local span = math.max(g.x2 - g.x1, g.y2 - g.y1)
+          local dash = math.max(1.5, span / 24)
+          for k = 1, 4 do
+            out[#out + 1] = rendering.draw_line { color = color, width = w, from = c[k], to = c[k % 4 + 1],
+              dash_length = dash, gap_length = dash * 0.7, surface = surface, players = { player }, render_mode = mode }
+          end
+        elseif g.x1 then
           local w = mode == "chart" and (sel and GR.WM_SEL or GR.WM) or (sel and GR.W_SEL or GR.W)
           if mode == "chart" then
             out[#out + 1] = rendering.draw_rectangle { color = GR.tint(color, sel and GR.FILL_SEL or GR.FILL), filled = true,
@@ -5328,6 +6364,10 @@ end
 
 function GR.power_text(g, i, n, sel)
   local w = fmt_power(GR.power_of(g))
+  if g.idle then
+    if sel then return { "production-plus.gr-power-idle-label", g.label or "", i, n, g.count or 0, w } end
+    return { "production-plus.gr-power-idle-short", g.label or "", g.count or 0, w }
+  end
   if sel then return { "production-plus.gr-power-label", g.label or "", i, n, g.count or 0, w } end
   return { "production-plus.gr-power-short", g.label or "", g.count or 0, w }
 end
@@ -5346,7 +6386,9 @@ function GR.power_tick(player, st)
 end
 
 function GR.row_caption(m, g, i)
-  if m.power then return { "production-plus.gr-row-power", i, g.label or "", g.count or 0, fmt_power(GR.power_of(g)) } end
+  if m.power then
+    return { g.idle and "production-plus.gr-row-power-idle" or "production-plus.gr-row-power", i, g.label or "", g.count or 0, fmt_power(GR.power_of(g)) }
+  end
   return m.kind == "base" and { "production-plus.gr-row-base", i, g.count, g.inside }
     or m.kind == "point" and { "production-plus.gr-row-spawner", i }
     or g.label and m.ov and { "production-plus.gr-row-named", i, g.label, g.count or 0 }
@@ -5414,8 +6456,16 @@ function GR.panel_build(player, st)
     tags = { pp = "gr_step", dir = -1 }, tooltip = { "production-plus.gr-prev" } }
   bar.add { type = "sprite-button", style = "frame_action_button", sprite = pick_sprite("utility/speed_down", "utility/down_arrow", "utility/questionmark"),
     tags = { pp = "gr_step", dir = 1 }, tooltip = { "production-plus.gr-next" } }
+  if m.power and (m.hidden or 0) + (m.all and 1 or 0) > 0 then
+    local ab = bar.add { type = "sprite-button", style = "frame_action_button",
+      sprite = pick_sprite("utility/search", "utility/search_icon", "utility/questionmark"), tags = { pp = "gr_all" },
+      tooltip = { m.all and "production-plus.gr-all-off-tooltip" or "production-plus.gr-all-tooltip", m.hidden or 0 } }
+    if m.all then pcall(function() ab.toggled = true end) end
+  end
   bar.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close", tags = { pp = "gr_close" } }
-  local sub = f.add { type = "label", caption = m.title }
+  local title = m.title
+  if m.power and (m.hidden or 0) > 0 then title = { "production-plus.gr-hidden", title, #m.groups, m.hidden } end
+  local sub = f.add { type = "label", caption = title }
   sub.style.font_color = CLR.LABEL
   sub.style.maximal_width = EV.P.W - 16
   sub.style.bottom_padding = 4
@@ -5484,7 +6534,7 @@ function GR.click_at(player, st, x, y)
       hit = (x - g.x) ^ 2 + (y - g.y) ^ 2 <= r * r
       area = r * r * 3.1416
     end
-    if hit then hits[#hits + 1] = { i = i, area = area } end
+    if hit and not (g.only_sel and i ~= m.cur) then hits[#hits + 1] = { i = i, area = area } end
   end
   if #hits == 0 then return end
   table.sort(hits, function(a, b) if a.area ~= b.area then return a.area < b.area end return a.i < b.i end)
@@ -5504,7 +6554,22 @@ GR.OV = { NAME = "pp_overlay", W = 254, RIGHT = 12, Y = 307, EVERY = 30, BTN = 4
 GR.OV.MINI = { TOP = 176, W = 254, RIGHT = 12, GAP = 8 }
 
 -- "map" (chart) or "world" (the minimap is showing).
+-- Cog setting: keep the panel as the column beside the minimap in map view too.
+function GR.ov_column(player)
+  local v = false
+  pcall(function() v = player.mod_settings["pp-ov-column"].value end)
+  return v == true
+end
+
+function GR.ov_collapsed(player)
+  if not GR.ov_column(player) then return false end
+  local v = false
+  pcall(function() v = player.mod_settings["pp-ov-collapsed"].value end)
+  return v == true
+end
+
 function GR.ov_mode(player)
+  if GR.ov_column(player) then return "world" end
   local mode
   pcall(function() mode = player.render_mode end)
   -- remote view zoomed in past the map shows the world as "chart_zoomed_in" (with the minimap)
@@ -5526,9 +6591,27 @@ function GR.ov_active(st)
   return st.gr_map and st.gr_map.ov or nil
 end
 
+-- Cog setting: no overlay panel at all.
+function GR.ov_hidden(player)
+  local v = false
+  pcall(function() v = player.mod_settings["pp-ov-hidden"].value end)
+  return v == true
+end
+
+-- Switch off whatever overlay is on (used when the panel is hidden).
+function GR.ov_end(player, st)
+  local k = GR.ov_active(st)
+  if storage.ov_wait then storage.ov_wait[player.index] = nil end
+  if not k then return end
+  if k == "territory" then EV.vul_end(player, st)
+  elseif k == "traffic" then LG.tr_finish(player, st)
+  else GR.finish(player, st) end
+end
+
 function GR.ov_build(player)
   local old = player.gui.screen[GR.OV.NAME]
   if old and old.valid then old.destroy() end
+  if GR.ov_hidden(player) then return end
   local st = get_state(player.index)
   local surface = player.surface
   local mode = GR.ov_mode(player)
@@ -5541,13 +6624,52 @@ function GR.ov_build(player)
   end
   local active = GR.ov_active(st)
   local pending = storage.ov_wait and storage.ov_wait[player.index]
+  if GR.ov_collapsed(player) then
+    -- tucked behind the minimap: a narrow tab to pull it back out, and a dot while an overlay is on
+    f.tags = { surface = surface.name, mode = mode, collapsed = true }
+    f.style.padding = { 4, 0, 4, 2 }
+    local b = f.add { type = "button", caption = "◀", tags = { pp = "ov_collapse", v = false },
+      tooltip = { "production-plus.ov-expand-tooltip" } }
+    b.style.width = 18
+    b.style.height = 2 * GR.OV.BTN
+    b.style.padding = 0
+    b.style.minimal_width = 0
+    if active or pending then
+      local dot = f.add { type = "label", caption = "[font=default-bold]●[/font]", tooltip = { "production-plus.ov-collapsed-active" } }
+      dot.style.font_color = { 1, 0.8, 0.2 }
+      dot.style.left_padding = 3
+    end
+    GR.ov_place(player, f)
+    return
+  end
   local traffic = active == "traffic"
-  -- world view: [traffic options] [column of slots], the options beside the traffic slot (the last one)
+  local power = active == "producers" or active == "consumers"
+  -- world view: [options] [column of slots], the options beside their slot
   local body = f
+  if vert and GR.ov_column(player) then
+    -- collapse button above the column, right-aligned over the slots
+    local top = f.add { type = "flow", direction = "horizontal" }
+    local push = top.add { type = "empty-widget" }
+    push.style.horizontally_stretchable = true
+    local b = top.add { type = "button", caption = "▶", tags = { pp = "ov_collapse", v = true },
+      tooltip = { "production-plus.ov-collapse-tooltip" } }
+    b.style.width = GR.OV.BTN
+    b.style.height = 20
+    b.style.padding = 0
+    b.style.minimal_width = 0
+    b.style.font = "default-small"
+  end
   if vert then
     body = f.add { type = "flow", direction = "horizontal" }
     body.style.horizontal_spacing = 0
-    if traffic then
+    if power then
+      local left = body.add { type = "flow", direction = "vertical" }
+      left.style.vertical_spacing = 0
+      local slot = active == "producers" and 3 or 4
+      local pad = left.add { type = "empty-widget" }
+      pad.style.height = (slot - 1) * GR.OV.BTN
+      GR.ov_pmin(left, player, active, true)
+    elseif traffic then
       local left = body.add { type = "flow", direction = "vertical" }
       left.style.vertical_spacing = 0
       local pad = left.add { type = "empty-widget" }
@@ -5578,6 +6700,10 @@ function GR.ov_build(player)
     b.style.size = GR.OV.BTN
     if d.k == "territory" then b.enabled = EV.has_territories(surface) end
   end
+  if power and not vert then
+    -- the cut-off for this overlay, under the buttons
+    GR.ov_pmin(f, player, active, false)
+  end
   if traffic and not vert then
     -- traffic options, in a column under the traffic button (the last slot)
     local opt = f.add { type = "flow", direction = "horizontal" }
@@ -5592,6 +6718,40 @@ function GR.ov_build(player)
     if vert then status.style.maximal_width = (traffic and 3 or 1) * GR.OV.BTN; status.style.single_line = false end
   end
   GR.ov_place(player, f)
+end
+
+-- Power producers / consumers: smallest group shown, typed in MW or stepped by 5.
+GR.OV.PMIN_W = 210   -- width of that block, for placing the world-view column
+function GR.ov_pmin(parent, player, what, side)
+  local fr = parent.add { type = "frame", style = "inside_deep_frame", direction = "vertical" }
+  fr.style.padding = 4
+  if side then fr.style.width = GR.OV.PMIN_W elseif side == false then fr.style.top_margin = 6 end
+  local fields = {}
+  for _, bound in ipairs({ "min", "max" }) do
+    local row = fr.add { type = "flow", direction = "horizontal" }
+    row.style.vertical_align = "center"
+    row.style.horizontal_spacing = 4
+    local v = bound == "max" and PW.show_max(player, what) or PW.show_min(player, what)
+    local tip = { "production-plus.power-" .. bound .. "-tooltip-" .. what }
+    local l = row.add { type = "label", caption = { "production-plus.power-" .. bound }, tooltip = tip }
+    l.style.width = 34
+    local minus = row.add { type = "button", caption = "-", tags = { pp = "pmin_step", dir = -1, what = what, bound = bound },
+      tooltip = { "production-plus.power-min-minus-tooltip" } }
+    minus.style.width = 28
+    minus.enabled = v > PW.SHOW.MIN
+    local tf = row.add { type = "textfield", text = PW.bound_text(v, bound), numeric = true,
+      allow_decimal = true, allow_negative = false, lose_focus_on_confirm = true,
+      tags = { pp = "pmin_text", what = what, bound = bound }, tooltip = tip }
+    tf.style.width = 64
+    tf.style.horizontal_align = "right"
+    fields[bound] = tf
+    row.add { type = "label", caption = "MW", tooltip = tip }
+    local plus = row.add { type = "button", caption = "+", tags = { pp = "pmin_step", dir = 1, what = what, bound = bound },
+      tooltip = { "production-plus.power-min-plus-tooltip" } }
+    plus.style.width = 28
+    plus.enabled = v < PW.SHOW.MAX
+  end
+  return fields
 end
 
 -- The two traffic toggles (stay in map view, show in world view).
@@ -5611,13 +6771,43 @@ function GR.ov_opts(parent, st, dir)
   end
 end
 
+-- Cog setting: nudge the panel (all layouts) by a few pixels, before UI scale.
+GR.OV.NUDGE = { STEP = 4, BIG = 20, MAX_X = 400, MAX_Y = 600 }
+-- Two offsets: "col" (the column beside the minimap and its collapsed tab), "bar" (map view bar).
+GR.OV.OFFSET = { col = { "pp-ov-dx", "pp-ov-dy" }, bar = { "pp-ov-mx", "pp-ov-my" } }
+function GR.ov_offset(player, which)
+  local k = GR.OV.OFFSET[which or "col"]
+  local dx, dy = 0, 0
+  pcall(function() dx = player.mod_settings[k[1]].value end)
+  pcall(function() dy = player.mod_settings[k[2]].value end)
+  return dx or 0, dy or 0
+end
+
 function GR.ov_place(player, f)
+  GR.ov_place_base(player, f)
+  local which = (f.tags.collapsed or f.tags.mode == "world") and "col" or "bar"
+  local dx, dy = GR.ov_offset(player, which)
+  if dx ~= 0 or dy ~= 0 then
+    local sc = player.display_scale or 1
+    local l = f.location
+    local x, y = l.x or l[1], l.y or l[2]
+    f.location = { x + math.floor(dx * sc), y + math.floor(dy * sc) }
+  end
+end
+
+function GR.ov_place_base(player, f)
   local sc = player.display_scale or 1
   local res = player.display_resolution
-  if f.tags.mode == "world" then
+  if f.tags.collapsed then
     local M = GR.OV.MINI
-    local cols = (GR.ov_active(get_state(player.index)) == "traffic") and 3 or 1
-    local w = cols * GR.OV.BTN + 4
+    -- same edge and top as the expanded column (tab: 18 px button + 2 px padding)
+    f.location = { math.floor(res.width - (M.RIGHT + M.W + M.GAP + 20) * sc), math.floor(M.TOP * sc) }
+  elseif f.tags.mode == "world" then
+    local M = GR.OV.MINI
+    local act = GR.ov_active(get_state(player.index))
+    local w = GR.OV.BTN + 4
+    if act == "traffic" then w = w + 2 * GR.OV.BTN
+    elseif act == "producers" or act == "consumers" then w = w + GR.OV.PMIN_W end
     f.location = { math.floor(res.width - (M.RIGHT + M.W + M.GAP + w) * sc), math.floor(M.TOP * sc) }
   else
     f.location = { math.floor(res.width - (GR.OV.W + GR.OV.RIGHT) * sc), math.floor(GR.OV.Y * sc) }
@@ -5641,7 +6831,14 @@ function GR.ov_tick(tick)
   local full = tick % GR.OV.EVERY == 0
   for _, player in pairs(game.connected_players) do
     local f = player.gui.screen[GR.OV.NAME]
-    if not full then
+    if GR.ov_hidden(player) then
+      -- no panel; an overlay opened from the window ends when you leave the map
+      if f and f.valid then f.destroy() end
+      if full and player.controller_type ~= defines.controllers.remote then
+        local st = get_state(player.index)
+        if GR.ov_active(st) then GR.ov_end(player, st) end
+      end
+    elseif not full then
       -- between the full checks: only follow map <-> world view, so the panel moves right away
       if f and f.valid and player.controller_type == defines.controllers.remote and f.tags.mode ~= GR.ov_mode(player) then
         GR.ov_build(player)
@@ -5677,7 +6874,7 @@ end
 
 -- Power: producers or consumers across every network on the planet.
 function GR.ov_power_groups(player, st, pw, surface, what)
-  local groups = {}
+  local all = {}
   local names = power_state(st)
   local nets = {}
   for _, n in ipairs(pw.power.nets or {}) do
@@ -5686,50 +6883,71 @@ function GR.ov_power_groups(player, st, pw, surface, what)
       local cls = find_clusters(player, n, what)
       if #cls > 0 then nets[#nets + 1] = net_label(player, names, n) end
       GR.power_label(n, cls, what)
-      for _, cl in ipairs(cls) do groups[#groups + 1] = cl end
+      for _, cl in ipairs(cls) do all[#all + 1] = cl end
     end
   end
-  table.sort(groups, function(a, b)
-    local pa, pb = GR.power_of(a), GR.power_of(b)
-    if pa ~= pb then return pa > pb end
-    if a.count ~= b.count then return a.count > b.count end
-    return a.x1 < b.x1
-  end)
+  local groups = GR.power_pick(player, st, all, what)
   groups.nets = #nets == 1 and nets[1] or (#nets > 1 and { "production-plus.ov-several-nets", #nets }) or nil
   return groups
 end
 
--- Power groups: named after their most common building; each remembers its network
--- and how many of each building type the whole network has (to share out the measured power).
-function GR.power_label(n, clusters, what)
-  local totals = {}
-  for _, cl in ipairs(clusters) do
-    for nm, c in pairs(cl.names or {}) do totals[nm] = (totals[nm] or 0) + c end
+-- Groups inside the Min / Max cut-offs for producers or consumers (what active groups draw
+-- now, what idle ones could draw), active first. "Show all" lifts the cut-offs.
+-- A group's identity across rescans: kind, planet, main building and rough position.
+function PW.gkey(g, what)
+  local cx, cy = math.floor((g.x1 + g.x2) / 64), math.floor((g.y1 + g.y2) / 64)
+  return (what or g.what or "") .. "|" .. (g.surface or "") .. "|" .. (g.main or "") .. "|" .. cx .. "," .. cy
+end
+
+-- for_tab: the Power tab lists groups hidden from the map too (marked .off); the overlay leaves them out.
+function GR.power_pick(player, st, all, what, for_tab)
+  local off = st.pg_hide or {}
+  local floor = PW.show_min(player, what) * 1e6
+  local ceil = PW.show_max(player, what) * 1e6
+  if ceil <= 0 then ceil = math.huge end
+  local act, idle = {}, {}
+  for _, g in ipairs(all) do
+    if g.idle then idle[#idle + 1] = g else act[#act + 1] = g end
   end
+  local function by(field)
+    return function(a, b)
+      if a[field] ~= b[field] then return a[field] > b[field] end
+      if a.count ~= b.count then return a.count > b.count end
+      return a.x1 < b.x1
+    end
+  end
+  table.sort(act, by("pw_now"))
+  table.sort(idle, by("pw_max"))
+  local groups, hidden = {}, 0
+  local showall = st.gr_all
+  local function take(g, v)
+    g.off = off[PW.gkey(g, what)] or nil
+    if not (showall or (v >= floor and v <= ceil)) then hidden = hidden + 1
+    elseif g.off and not for_tab and not showall then hidden = hidden + 1
+    else groups[#groups + 1] = g end
+  end
+  for _, g in ipairs(act) do take(g, g.pw_now) end
+  for _, g in ipairs(idle) do take(g, g.pw_max) end
+  groups.hidden = hidden
+  groups.total = #all
+  return groups
+end
+
+function GR.power_label(n, clusters, what)
   for _, cl in ipairs(clusters) do
     local main, best = nil, -1
-    for nm, c in pairs(cl.names or {}) do if c > best then main, best = nm, c end end
+    for nm, w in pairs(cl.by or {}) do if w > best then main, best = nm, w end end
     local proto = main and prototypes.entity[main]
     cl.main = main
     cl.label = main and { "", "[entity=" .. main .. "] ", proto and proto.localised_name or main } or ""
-    cl.net, cl.totals, cl.what = n.net, totals, what
+    cl.net, cl.what, cl.surface = n.net, what, cl.surface or n.surface
   end
 end
 
--- Power of one group (W), from the network's 5 s statistics shared out by building count.
+-- Power of one group (W): what it draws now, or for an idle group what it could draw.
 function GR.power_of(g)
-  if not (g.net and g.net.valid and g.names) then return 0 end
-  local cat = g.what == "producers" and "output" or "input"
-  local total = 0
-  pcall(function()
-    local stats = g.net.statistics
-    for nm, c in pairs(g.names) do
-      local all = g.totals[nm] or c
-      local v = stats.get_flow_count { name = nm, category = cat, precision_index = defines.flow_precision_index.five_seconds, count = true } / 5
-      total = total + v * c / math.max(all, 1)
-    end
-  end)
-  return total
+  if g.idle then return g.pw_max or 0 end
+  return g.pw_now or 0
 end
 
 -- Open overlay k for the planet in view; scans first when there's nothing to show yet.
@@ -5795,9 +7013,12 @@ function GR.ov_show(player, st, k, surface, groups)
   local title = { "production-plus.ov-title-" .. k }
   if power and groups.nets then title = { "production-plus.gr-title", title, groups.nets } end
   groups.nets = nil
+  local hidden = groups.hidden
+  groups.hidden, groups.total = nil, nil
   GR.start(player, st, {
     key = "ov|" .. k .. "|" .. surface.name, kind = sp.kind, ov = k, surface = surface.name, color = sp.color,
     title = title, label = { "production-plus.ov-" .. k }, groups = groups, power = power,
+    hidden = power and hidden or nil, all = power and st.gr_all or nil,
   })
   GR.ov_refresh(player)
 end
@@ -5873,7 +7094,7 @@ function GR.land(player, st)
   if k == "pollution" or k == "bases" then
     st.view, st.kind = "table", "pollution"
   elseif k == "producers" or k == "consumers" then
-    st.view, st.kind = "columns", "power"
+    st.view, st.kind = "table", "power"
     local g = st.gr_map and st.gr_map.groups[st.gr_map.cur]
     if g and g.net and g.net.valid then
       local ps = power_state(st)
@@ -7077,6 +8298,66 @@ function LG.play(real, node, fresh)
   return true
 end
 
+-- Bring what's on screen in line with a recording, element by element. Elements that
+-- still match (type, style, direction, which style fields are set) are updated in place;
+-- one that doesn't is replaced at its own index, and extra ones are removed. Scroll panes
+-- survive, so their scroll position does too, even when rows come and go or change colour.
+LG.UPD = { "caption", "tooltip", "tags", "value", "sprite", "enabled", "visible", "toggled" }
+function LG.style_sig(k)
+  local sk = {}
+  for name in pairs(k.style) do sk[#sk + 1] = name end
+  table.sort(sk)
+  return table.concat(sk, ",")
+end
+
+function LG.matches(el, k, sigs, path)
+  local s = k.spec
+  if not (el and el.valid) or el.type ~= s.type then return false end
+  if s.style and el.style.name ~= s.style then return false end
+  if s.direction and el.direction ~= s.direction then return false end
+  if s.column_count and el.column_count ~= s.column_count then return false end
+  return sigs[path] == LG.style_sig(k)
+end
+
+function LG.merge(real, node, sigs, path)
+  path = path or ""
+  local have = real.children
+  for i, k in ipairs(node.kids) do
+    local p = path .. "/" .. i
+    local el = have[i]
+    if LG.matches(el, k, sigs, p) then
+      local s = k.spec
+      for _, f in ipairs(LG.UPD) do
+        if s[f] ~= nil and el[f] ~= s[f] then el[f] = s[f] end
+      end
+      for name, v in pairs(k.style) do el.style[name] = v end
+      LG.merge(el, k, sigs, p)
+    else
+      if el and el.valid then el.destroy() end
+      local spec = {}
+      for f, v in pairs(k.spec) do spec[f] = v end
+      spec.index = i
+      el = real.add(spec)
+      for name, v in pairs(k.style) do el.style[name] = v end
+      sigs[p] = LG.style_sig(k)
+      -- fresh subtree: record every descendant's signature
+      local function fresh(e, kk, pp)
+        for j, c in ipairs(kk.kids) do
+          local ce = e.add(c.spec)
+          for name, v in pairs(c.style) do ce.style[name] = v end
+          sigs[pp .. "/" .. j] = LG.style_sig(c)
+          fresh(ce, c, pp .. "/" .. j)
+        end
+      end
+      fresh(el, k, p)
+    end
+    have = real.children
+  end
+  for i = #have, #node.kids + 1, -1 do
+    if have[i].valid then have[i].destroy() end
+  end
+end
+
 LG.REQ_EVERY = 180   -- ticks a requests/storage scan is reused by the sub-tabs
 
 function LG.req_cached(nd, net)
@@ -7105,11 +8386,13 @@ function LG.sub(player, st)
   if not (real and real.valid) then return end
   local rec = LG.rec_el({})
   LG.sub_fill(rec, player, st, view)
-  local shape = LG.shape(rec)
-  if view.sub_shape == shape and view.sub_key == (st.lg_sel or "") .. "|" .. (st.lg_sub or "") and LG.play(real, rec, false) then return end
-  real.clear()
-  LG.play(real, rec, true)
-  view.sub_shape, view.sub_key = shape, (st.lg_sel or "") .. "|" .. (st.lg_sub or "")
+  local key = (st.lg_sel or "") .. "|" .. (st.lg_sub or "")
+  if view.sub_key ~= key or not view.sub_sigs then
+    real.clear()
+    view.sub_sigs = {}
+    view.sub_key = key
+  end
+  LG.merge(real, rec, view.sub_sigs)
 end
 
 -- Sub-tab layout: four summary tiles, a table on the left (rows can be picked),
@@ -8177,27 +9460,31 @@ function LG.tr_panel(player, st)
   sp.style.maximal_height = EV.P.ROWS * EV.P.ROW_H
   sp.style.width = EV.P.W + 120
   local rows = {}
-  if #m.data.routes == 0 then
-    local l = sp.add { type = "label", caption = { "production-plus.lg-flow-none" } }
-    l.style.single_line = false
-    l.style.maximal_width = EV.P.W + 104
-  end
+  st.tr_sp = sp
+  st.tr_none = sp.add { type = "label", caption = { "production-plus.lg-flow-none" } }
+  st.tr_none.style.single_line = false
+  st.tr_none.style.maximal_width = EV.P.W + 104
+  st.tr_none.visible = #m.data.routes == 0
   for i, r in ipairs(m.data.routes) do
     if i > LG.TR.ROWS then break end
-    local on = m.sel and m.sel.t == "route" and m.sel.key == r.key
-    local tags = { pp = "tr_pick", i = i }
-    local fr = sp.add { type = "frame", style = on and "pp_cell_selected" or "pp_row", tags = tags }
-    fr.style.width = EV.P.W + 108
-    local lab = fr.add { type = "label", caption = LG.tr_row_caption(r, i), tags = tags }
-    lab.style.maximal_width = EV.P.W + 100
-    lab.style.left_padding = 6
-    if on then lab.style.font_color = CLR.SELECTED_TEXT end
-    rows[i] = { frame = fr, label = lab, key = r.key }
+    rows[i] = LG.tr_add_row(sp, m, r, i)
   end
   st.tr_panel = rows
   st.tr_det = f.add { type = "flow", direction = "vertical" }
   LG.tr_details(player, st)
   EV.panel_place(player, f)
+end
+
+function LG.tr_add_row(sp, m, r, i)
+  local on = m.sel and m.sel.t == "route" and m.sel.key == r.key
+  local tags = { pp = "tr_pick", i = i }
+  local fr = sp.add { type = "frame", style = on and "pp_cell_selected" or "pp_row", tags = tags }
+  fr.style.width = EV.P.W + 108
+  local lab = fr.add { type = "label", caption = LG.tr_row_caption(r, i), tags = tags }
+  lab.style.maximal_width = EV.P.W + 100
+  lab.style.left_padding = 6
+  if on then lab.style.font_color = CLR.SELECTED_TEXT end
+  return { frame = fr, label = lab, key = r.key }
 end
 
 -- The cluster a selection points at (a box, or the box around a chest).
@@ -8230,14 +9517,16 @@ function LG.tr_details(player, st)
   -- are updated in place, so the details keep their scroll position between refreshes
   local rec = LG.rec_el({})
   LG.tr_details_fill(player, st, rec)
-  local shape = LG.shape(rec)
   local m = st.tr_map
   local sel = m and m.sel
   local key = sel and ((sel.t or "") .. "|" .. tostring(sel.key or sel.un or "")) or ""
-  if st.tr_det_shape == shape and st.tr_det_key == key and #det.children > 0 and LG.play(det, rec, false) then return end
-  det.clear()
-  LG.play(det, rec, true)
-  st.tr_det_shape, st.tr_det_key = shape, key
+  -- a new selection starts at the top; the same one keeps its scroll position
+  if st.tr_det_key ~= key or not st.tr_det_sigs then
+    det.clear()
+    st.tr_det_sigs = {}
+    st.tr_det_key = key
+  end
+  LG.merge(det, rec, st.tr_det_sigs)
 end
 
 function LG.tr_details_fill(player, st, det)
@@ -8632,18 +9921,30 @@ function LG.area_machines(a)
   return order
 end
 
--- Every 5 s: same number of rows -> update them in place (keeps the scroll position).
+-- Every 5 s: rows are updated in place, added or removed at the end (keeps the scroll position).
 function LG.tr_panel_update(player, st)
   local m = st.tr_map
   local rows = st.tr_panel
   local pf = player.gui.screen[EV.P.NAME]
   local n = math.min(#m.data.routes, LG.TR.ROWS)
-  if not (pf and pf.valid and rows and #rows == n and n > 0 and st.tr_det and st.tr_det.valid) then return LG.tr_panel(player, st) end
+  local sp = st.tr_sp
+  if not (pf and pf.valid and rows and sp and sp.valid and st.tr_none and st.tr_none.valid and st.tr_det and st.tr_det.valid) then
+    return LG.tr_panel(player, st)
+  end
+  st.tr_none.visible = n == 0
   for i = 1, n do
     local r, row = m.data.routes[i], rows[i]
-    if not (row.frame.valid and row.label.valid) then return LG.tr_panel(player, st) end
-    row.label.caption = LG.tr_row_caption(r, i)
-    row.key = r.key
+    if row and not (row.frame.valid and row.label.valid) then return LG.tr_panel(player, st) end
+    if row then
+      row.label.caption = LG.tr_row_caption(r, i)
+      row.key = r.key
+    else
+      rows[i] = LG.tr_add_row(sp, m, r, i)
+    end
+  end
+  for i = #rows, n + 1, -1 do
+    if rows[i].frame.valid then rows[i].frame.destroy() end
+    rows[i] = nil
   end
   LG.tr_mark_rows(st, true)
   LG.tr_details(player, st)
@@ -8655,7 +9956,7 @@ function LG.tr_mark_rows(st, keep_scroll)
     if row.frame.valid then
       local on = m and m.sel and m.sel.t == "route" and m.sel.key == row.key
       row.frame.style = on and "pp_cell_selected" or "pp_row"
-      row.frame.style.width = EV.P.W + 84
+      row.frame.style.width = EV.P.W + 108
       row.label.style.font_color = on and CLR.SELECTED_TEXT or CLR.WHITE
       if on and not keep_scroll then pcall(function() row.frame.parent.scroll_to_element(row.frame) end) end
     end
@@ -9244,7 +10545,7 @@ end
 ---------------------------------------------------------------------------
 
 local SETTINGS = "pp_settings"
-local SETTINGS_W = 460
+local SETTINGS_W = 480
 
 local function destroy_settings(player)
   local f = player.gui.screen[SETTINGS]
@@ -9273,14 +10574,34 @@ build_settings = function(player, st)
   f.style.width = SETTINGS_W
   local inner = f.add { type = "frame", style = "inside_shallow_frame_with_padding", direction = "vertical" }
   inner.style.horizontally_stretchable = true
-  local t = inner.add { type = "table", column_count = 2 }
-  t.style.horizontal_spacing = 16
-  t.style.vertical_spacing = 8
-  t.style.column_alignments[1] = "middle-left"
-  t.style.column_alignments[2] = "middle-left"
+  local LW = 140   -- label column, the same in every group so the controls line up
+  -- one group: a heading, a divider, then label / control rows
+  local first = true
+  local function group(key)
+    if not first then
+      local line = inner.add { type = "line", direction = "horizontal" }
+      line.style.top_margin = 6
+      line.style.bottom_margin = 2
+    end
+    first = false
+    local hd = inner.add { type = "label", style = "caption_label", caption = { "production-plus.settings-group-" .. key } }
+    hd.style.bottom_margin = 4
+    local t = inner.add { type = "table", column_count = 2 }
+    t.style.horizontal_spacing = 16
+    t.style.vertical_spacing = 8
+    t.style.left_padding = 8
+    t.style.column_alignments[1] = "middle-left"
+    t.style.column_alignments[2] = "middle-left"
+    return t
+  end
+  local function name(t, key)
+    local l = t.add { type = "label", caption = { "production-plus." .. key }, tooltip = { "production-plus." .. key .. "-tooltip" } }
+    l.style.width = LW
+  end
 
-  -- Window mode
-  t.add { type = "label", caption = { "production-plus.window-mode" }, tooltip = { "production-plus.window-mode-tooltip" } }
+  -- Production window
+  local t = group("window")
+  name(t, "window-mode")
   local idx = 1
   for i, m in ipairs(WINDOW_MODES) do if m == window_mode(player) then idx = i end end
   local dd = t.add { type = "drop-down", selected_index = idx, tags = { pp = "wmode" },
@@ -9288,8 +10609,7 @@ build_settings = function(player, st)
     items = { { "production-plus.wmode-plus" }, { "production-plus.wmode-vanilla" }, { "production-plus.wmode-plus-only" } } }
   dd.style.width = 240
 
-  -- Graph scale
-  t.add { type = "label", caption = { "production-plus.graph-scale" }, tooltip = { "production-plus.graph-scale-tooltip" } }
+  name(t, "graph-scale")
   local r = t.add { type = "flow", direction = "horizontal" }
   r.style.vertical_align = "center"
   r.style.horizontal_spacing = 4
@@ -9306,8 +10626,57 @@ build_settings = function(player, st)
   plus.style.width = 28
   plus.enabled = cur < GS.MAX
 
-  -- Belt walk length (logistics traffic: how far provider chests are traced up their belts)
-  t.add { type = "label", caption = { "production-plus.belt-walk" }, tooltip = { "production-plus.belt-walk-tooltip" } }
+  -- Map overlay panel
+  t = group("overlay")
+  local shown = not GR.ov_hidden(player)
+  name(t, "ov-show")
+  local osr = t.add { type = "flow", direction = "horizontal" }
+  osr.style.horizontal_spacing = 4
+  for _, o in ipairs({ { v = true, key = "on" }, { v = false, key = "off" } }) do
+    local b = toggle_button(osr, { "production-plus.ov-column-" .. o.key }, { pp = "ov_show", v = o.v }, shown == o.v,
+      { "production-plus.ov-show-tooltip" })
+    b.style.width = 56
+  end
+  name(t, "ov-column")
+  local ocr = t.add { type = "flow", direction = "horizontal" }
+  ocr.style.horizontal_spacing = 4
+  local col_on = GR.ov_column(player)
+  for _, o in ipairs({ { v = true, key = "on" }, { v = false, key = "off" } }) do
+    local b = toggle_button(ocr, { "production-plus.ov-column-" .. o.key }, { pp = "ov_column", v = o.v }, col_on == o.v,
+      { "production-plus.ov-column-tooltip" })
+    b.style.width = 56
+    b.enabled = shown
+  end
+  local N = GR.OV.NUDGE
+  for _, which in ipairs({ "bar", "col" }) do
+    name(t, "ov-offset-" .. which)
+    local orow = t.add { type = "flow", direction = "horizontal" }
+    orow.style.vertical_align = "center"
+    orow.style.horizontal_spacing = 2
+    local dx, dy = GR.ov_offset(player, which)
+    local live = shown and (which == "col" or not col_on)   -- the bar isn't shown while the column setting is on
+    for _, a in ipairs({ { "◀", -1, 0 }, { "▲", 0, -1 }, { "▼", 0, 1 }, { "▶", 1, 0 } }) do
+      local b = orow.add { type = "button", caption = a[1], tags = { pp = "ov_nudge", which = which, dx = a[2], dy = a[3] },
+        tooltip = { "production-plus.ov-nudge-tooltip" } }
+      b.style.width = 28
+      b.style.minimal_width = 0
+      b.style.padding = 0
+      b.enabled = live and ((a[2] < 0 and dx > -N.MAX_X) or (a[2] > 0 and dx < N.MAX_X) or (a[3] < 0 and dy > -N.MAX_Y) or (a[3] > 0 and dy < N.MAX_Y))
+    end
+    local ol = orow.add { type = "label", caption = string.format("%d, %d", dx, dy), tooltip = { "production-plus.ov-offset-" .. which .. "-tooltip" } }
+    ol.style.width = 78
+    ol.style.horizontal_align = "center"
+    if not live then ol.style.font_color = CLR.LABEL end
+    local rb = orow.add { type = "button", caption = { "production-plus.ov-offset-reset" }, tags = { pp = "ov_nudge", which = which, reset = true },
+      tooltip = { "production-plus.ov-offset-reset-tooltip" } }
+    rb.style.width = 60
+    rb.style.minimal_width = 0
+    rb.enabled = live and (dx ~= 0 or dy ~= 0)
+  end
+
+  -- Logistics traffic (how far provider chests are traced up their belts)
+  t = group("traffic")
+  name(t, "belt-walk")
   local bwr = t.add { type = "flow", direction = "horizontal" }
   bwr.style.vertical_align = "center"
   bwr.style.horizontal_spacing = 4
@@ -9426,7 +10795,41 @@ local function reset_orders(st)
   for _, k in ipairs(PANELS) do st.panels[k].order = nil end
 end
 
+local on_click
+-- Any "show on map" inside the Production Plus window closes the window: a click that moved
+-- the map view, or started a map session (groups, territories, traffic), counts as one.
 script.on_event(defines.events.on_gui_click, function(e)
+  local el = e.element
+  if not (el and el.valid) then return end
+  local in_window = false
+  local p = el
+  while p do
+    if p.name == WINDOW then in_window = true break end
+    p = p.parent
+  end
+  if not in_window then return on_click(e) end
+  local player = game.get_player(e.player_index)
+  local st = get_state(e.player_index)
+  local function where()
+    local remote = player.controller_type == defines.controllers.remote
+    local pos = remote and player.position
+    return remote, pos and pos.x, pos and pos.y, player.surface and player.surface.name
+  end
+  local r0, x0, y0, s0 = where()
+  local m0, v0, t0 = st.gr_map, st.vul_map, st.tr_map
+  on_click(e)
+  if not player.valid then return end
+  local r1, x1, y1, s1 = where()
+  local jumped = r1 and (not r0 or x0 ~= x1 or y0 ~= y1 or s0 ~= s1)
+  local session = (st.gr_map and st.gr_map ~= m0) or (st.vul_map and st.vul_map ~= v0) or (st.tr_map and st.tr_map ~= t0)
+  local frame = player.gui.screen[WINDOW]
+  if (jumped or session) and frame and frame.valid then
+    player.opened = nil
+    close_window(player)
+  end
+end)
+
+on_click = function(e)
   local el = e.element
   if not (el and el.valid) then return end
   get_state(e.player_index).gui_click_tick = game.tick
@@ -9455,6 +10858,8 @@ script.on_event(defines.events.on_gui_click, function(e)
   elseif action == "pt_find" then
     if tags.name and tags.name ~= "" then PT.find(player, st, tags.name) end
     if st.gr_map then player.opened = nil; close_window(player) end
+  elseif action == "ph_attack" then
+    if tags.x then LG.go(player, tags.x, tags.y, tags.s) end
   elseif action == "pt_spawners" then
     PT.show_spawners(player, st)
     if st.gr_map then player.opened = nil; close_window(player) end
@@ -9527,6 +10932,9 @@ script.on_event(defines.events.on_gui_click, function(e)
     LG.go(player, tags.x, tags.y, tags.s)
   elseif action == "ov" then
     GR.ov_click(player, st, tags.k)
+  elseif action == "ov_collapse" then
+    write_setting(player, "pp-ov-collapsed", tags.v == true)
+    GR.ov_build(player)
   elseif action == "tr_lock" then
     st.tr_lock = not st.tr_lock or nil
     if st.tr_lock then LG.tr_lock_apply(player, st) else st.tr_lim_saved = true; LG.tr_lock_release(player, st) end
@@ -9541,6 +10949,18 @@ script.on_event(defines.events.on_gui_click, function(e)
     GR.step(player, st, tags.dir)
   elseif action == "gr_close" then
     GR.finish(player, st)
+  elseif action == "gr_all" then
+    -- power groups: show every group, or only the ones that matter
+    local m = st.gr_map
+    if m and m.power and m.ov then
+      st.gr_all = not st.gr_all
+      local surface = game.surfaces[m.surface]
+      local pw = storage.ov_power and storage.ov_power[player.index]
+      if not (pw and pw.surface == m.surface and pw.power) then pw = { power = power_state(st) } end
+      local k = m.ov
+      GR.finish(player, st)
+      if surface then GR.ov_show(player, st, k, surface, GR.ov_power_groups(player, st, pw, surface, k)) end
+    end
   elseif action == "vul_close" then
     EV.vul_end(player, st)
   elseif action == "vul_sort" then
@@ -9552,6 +10972,41 @@ script.on_event(defines.events.on_gui_click, function(e)
     EV.show_base(player, st)
   elseif action == "settings" then
     set_settings_open(player, st, not st.settings_open)
+  elseif action == "pg_pick" then
+    PW.pg_click(player, st, tags.what, tags.i)
+  elseif action == "pg_map" then
+    PW.pg_open(player, st, tags.what, tags.i)
+  elseif action == "pmin_step" then
+    local step = e.shift and PW.SHOW.STEP * 10 or PW.SHOW.STEP
+    -- snap to the step: 7 + 5 -> 10, 7 - 5 -> 5
+    local cur = tags.bound == "max" and PW.show_max(player, tags.what) or PW.show_min(player, tags.what)
+    local n = tags.dir > 0 and (math.floor(cur / step) + 1) * step or (math.ceil(cur / step) - 1) * step
+    PW.set_min(player, st, tags.what, tostring(math.max(0, n)), true, tags.bound)
+    GR.ov_refresh(player)
+    PW.pg_sync(player, st, tags.what)
+  elseif action == "ov_nudge" then
+    local N = GR.OV.NUDGE
+    local which = tags.which or "col"
+    local dx, dy = GR.ov_offset(player, which)
+    if tags.reset then dx, dy = 0, 0 else
+      local step = e.shift and N.BIG or N.STEP
+      dx = math.max(-N.MAX_X, math.min(N.MAX_X, dx + (tags.dx or 0) * step))
+      dy = math.max(-N.MAX_Y, math.min(N.MAX_Y, dy + (tags.dy or 0) * step))
+    end
+    write_setting(player, GR.OV.OFFSET[which][1], dx)
+    write_setting(player, GR.OV.OFFSET[which][2], dy)
+    build_settings(player, st)
+    local of = player.gui.screen[GR.OV.NAME]
+    if of and of.valid then GR.ov_place(player, of) end
+  elseif action == "ov_show" then
+    write_setting(player, "pp-ov-hidden", tags.v ~= true)
+    if tags.v ~= true then GR.ov_end(player, st) end
+    build_settings(player, st)
+    if player.controller_type == defines.controllers.remote then GR.ov_build(player) end   -- builds, or removes it when hidden
+  elseif action == "ov_column" then
+    write_setting(player, "pp-ov-column", tags.v == true)
+    build_settings(player, st)
+    GR.ov_refresh(player)
   elseif action == "bwalk_step" then
     local step = e.shift and LG.BELT.STEP * 10 or LG.BELT.STEP
     local n = math.max(LG.BELT.MIN, math.min(LG.BELT.MAX, LG.belt_limit(player) + tags.dir * step))
@@ -9657,7 +11112,7 @@ script.on_event(defines.events.on_gui_click, function(e)
     end
     build_window(player)
   end
-end)
+end
 
 script.on_event(defines.events.on_gui_selected_tab_changed, function(e)
   local el = e.element
@@ -9712,8 +11167,38 @@ script.on_event(defines.events.on_gui_selection_state_changed, function(e)
   end
 end)
 
+-- Power tab: a group row's checkbox shows or hides that group on the map overlay.
+script.on_event(defines.events.on_gui_checked_state_changed, function(e)
+  local el = e.element
+  if not (el and el.valid and el.tags and el.tags.pp == "pg_vis") then return end
+  local player = game.get_player(e.player_index)
+  local st = get_state(e.player_index)
+  st.pg_hide = st.pg_hide or {}
+  st.pg_hide[el.tags.key] = (not el.state) or nil
+  local what = el.tags.what
+  local v = st.power_view and st.power_view.pg and st.power_view.pg[what]
+  local r = v and v.rows[el.tags.i]
+  if r then
+    r.idle = (not el.state) or r.idle
+    PW.pg_paint(r, st.pg_gsel and st.pg_gsel[what] == r.main)
+  end
+  -- an open overlay of that kind follows right away
+  local m = st.gr_map
+  if m and m.power and m.ov == what then
+    local surface = game.surfaces[m.surface]
+    local pw = storage.ov_power and storage.ov_power[player.index]
+    if not (pw and pw.surface == m.surface and pw.power) then pw = { power = power_state(st) } end
+    GR.finish(player, st)
+    if surface then GR.ov_show(player, st, what, surface, GR.ov_power_groups(player, st, pw, surface, what)) end
+  end
+end)
+
 script.on_event(defines.events.on_gui_text_changed, function(e)
   local el = e.element
+  if el and el.valid and el.tags and el.tags.pp == "pmin_text" then
+    PW.set_min(game.get_player(e.player_index), get_state(e.player_index), el.tags.what, el.text, false, el.tags.bound)
+    return
+  end
   if not (el and el.valid and el.tags and el.tags.pp == "search") then return end
   local player = game.get_player(e.player_index)
   local st = get_state(e.player_index)
@@ -9726,6 +11211,15 @@ end)
 
 script.on_event(defines.events.on_gui_confirmed, function(e)
   local el = e.element
+  if el and el.valid and el.tags and el.tags.pp == "pmin_text" then
+    local player = game.get_player(e.player_index)
+    local st = get_state(e.player_index)
+    local what = el.tags.what
+    PW.set_min(player, st, what, el.text, true, el.tags.bound)
+    GR.ov_refresh(player)
+    PW.pg_sync(player, st, what)
+    return
+  end
   if el and el.valid and el.tags and el.tags.pp == "lg_name" then
     local player = game.get_player(e.player_index)
     local st = get_state(e.player_index)
@@ -9771,6 +11265,35 @@ local function perf_new()
   local function p() local x = game.create_profiler(true); return x end
   return { list = p(), graph = p(), lsum = p(), gsum = p(), n = 0 }
 end
+-- /pp-power-check: the raw readings behind the Power tab, to confirm the units in a real save.
+commands.add_command("pp-power-check", { "production-plus.power-check-help" }, function(cmd)
+  local player = cmd.player_index and game.get_player(cmd.player_index)
+  if not player then return end
+  local st = get_state(player.index)
+  local ps = st.power
+  local n = ps and ps.nets and ps.nets[1]
+  if ps and ps.sel then n = find_net(ps, ps.sel) or n end
+  if not (n and n.net and n.net.valid) then player.print("Open the Power tab first.") return end
+  local stats = n.net.statistics
+  local idx = defines.flow_precision_index.five_seconds
+  player.print("Network " .. tostring(n.key) .. " on " .. tostring(n.surface))
+  for i = 1, math.min(3, #(n.prod_names or {})) do
+    local nm = n.prod_names[i]
+    local c1 = stats.get_flow_count { name = nm, category = "output", precision_index = idx, count = true }
+    local c0 = stats.get_flow_count { name = nm, category = "output", precision_index = idx, count = false }
+    local real, k = 0, 0
+    local surface = game.surfaces[n.surface]
+    for _, e in ipairs(surface and surface.find_entities_filtered { name = nm, force = player.force } or {}) do
+      if e.electric_network_id and n.subs and n.subs[e.electric_network_id] then
+        local ok, g = pcall(function() return e.energy_generated_last_tick end)
+        if ok and g then real = real + g * 60; k = k + 1 end
+      end
+    end
+    player.print(string.format("%s: count=true %.4g | count=false %.4g (x60 = %s) | buildings now %s (%d)",
+      nm, c1, c0, si_units(c0 * 60, "W"), si_units(real, "W"), k))
+  end
+end)
+
 commands.add_command("pp-perf", { "production-plus.perf-help" }, function(cmd)
   local player = cmd.player_index and game.get_player(cmd.player_index)
   if not player then return end
@@ -9790,7 +11313,8 @@ script.on_event(defines.events.on_tick, function(e)
     update_all_anchors()
   end
   translation_step()
-  if e.tick % EV.EVERY == 0 then EV.record(e.tick) end
+  if e.tick % EV.EVERY == 0 then EV.record(e.tick); PL.record(e.tick) end
+  PL.bg(e.tick)
   EV.vul_background(e.tick)
   EV.vul_map_tick(e.tick)
   EV.click_tick(e.tick)
@@ -9824,11 +11348,17 @@ script.on_event(defines.events.on_tick, function(e)
         elseif st.vul_sel and t % EV.V.SEL_EVERY == 0 then EV.vul_refresh(player, st, true) end
       elseif st.kind == "power" then
         local ps = power_state(st)
+        if ps.scan_where and ps.scan_where ~= PW.where(st, player) then
+          -- the tab now shows another planet: drop the old networks and scan this one
+          ps.nets, ps.scan, ps.sel = {}, nil, nil
+          start_power_scan(player, st)
+        end
         if ps.scan then
           power_scan_step(st)
         elseif ps.scan_started and e.tick - ps.scan_started >= PW.SCAN_INTERVAL then
           start_power_scan(player, st)
         end
+        if not ps.scan then PW.pg_step(player, st) end
         if t % PW.LIST_INTERVAL == 0 then power_refresh(player, st) end
       else
         continue_views(st)
@@ -9859,6 +11389,10 @@ script.on_event(defines.events.on_tick, function(e)
     end
   end
 end)
+
+script.on_event(defines.events.on_unit_group_finished_gathering, function(e) PL.group_set_off(e) end)
+script.on_event(defines.events.on_chunk_generated, function(e) PL.chunk_generated(e) end)
+script.on_event(defines.events.on_chunk_deleted, function(e) PL.chunk_deleted(e) end)
 
 script.on_init(function()
   init_storage()

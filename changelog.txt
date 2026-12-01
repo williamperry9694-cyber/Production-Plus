@@ -1,4 +1,40 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.3.3
+Date: 2026-12-01
+  Changes:
+    - Power tab: the Net graph is now "Production vs demand", two lines on one axis from 0 W: production (yellow) and demand (blue), like the vanilla power window. Demand running above production (a brownout) is shaded red between the lines. Production minus demand stays near zero on almost every network (generators only make what's drawn), so the old net line showed little but rounding.
+    - Power tab: that graph reads the networks' own history, so it's full the moment the tab opens instead of filling in from then. It follows the network picked in the list.
+---------------------------------------------------------------------------------------------------
+Version: 0.3.2
+Date: 2026-11-30
+  Changes:
+    - Power producer and consumer groups are rebuilt around what matters. A group is a block of similar buildings (the same kind, any tier, e.g. assembling machines 1-3) within about 16 tiles of each other, instead of every building in neighbouring 32-tile squares, which merged whole districts into one box.
+    - Inserters and loaders (any building with "loader" in its name too) never form groups, and neither do buildings that draw under 50 kW at full load (lamps, combinators and the like).
+    - Groups that are working are drawn as before and labelled with what they draw now. Idle groups are drawn with a dashed grey outline and a see-through fill, labelled with what they could draw if they all started. The list shows working groups first, then idle ones.
+    - Only groups worth looking at are shown: working groups drawing at least 10 MW, idle groups that could draw that much. The panel says how many are hidden, and a button shows them all.
+    - The overlay panel shows Min and Max cut-offs under the buttons while Power producers or Power consumers is open (beside the minimap column in world view): type them in MW (decimals allowed, Enter applies) or step them by 5 MW with − and +. Max is empty (no limit) by default. Producers and consumers each keep their own.
+    - Group boxes on the map have a stronger see-through fill.
+    - Group power is worked out from the buildings themselves (their full-load draw, modules included, and whether each one is working), so the numbers are real kW and MW.
+    - Power tab: under the network list, Producers and Consumers list the groups of the selected network (or of every network), with what they draw or make, distance and a map button that opens the overlay on that group. They share the overlays' Min / Max cut-offs. Groups are gathered in the background, a few hundred buildings per tick, and reused for a minute.
+    - The Power tab moved from the Columns view to the Table view (after Fluids).
+    - Power tab: the minimap is gone; three graphs show Production (one line per producer type), Consumption (one line per top consumer type) and Net (production minus demand) for the selected network, or all of them.
+    - Power tab: the network list is only as tall as its networks (up to four rows), leaving the rest to the group lists.
+    - Power tab group rows are clickable: a click graphs only that building type (click again for all), a quick double-click shows the group on the map, like its map button.
+    - Power tab group rows have a checkbox: untick it to leave that group off the map overlay (it stays in the list, greyed). The overlay's magnifier still shows every group.
+    - Any "show on map" inside the Production Plus window now closes the window.
+    - New cog setting "Overlay panel beside minimap" (On / Off, default Off). On: the map overlay panel stays as the column beside the minimap in map view too, clear of pinned map marks and other mods' buttons, and gets a ▶ button that tucks it away behind the minimap (a ◀ tab brings it back; a dot shows while an overlay is on). Both are remembered per player.
+    - New cog setting "Show panel" (Map overlay panel, default On). Off hides the overlay panel completely and switches off any overlay that's on; "show on map" buttons in the window still work, and an overlay opened that way ends when you leave the map.
+    - Cog settings are grouped by what they affect: Production window, Map overlay panel, Logistics traffic.
+    - New cog settings "Bar offset" and "Column offset" (Map overlay panel): nudge each of the overlay panel's two positions on its own, 4 px a click (Shift: 20 px) with ◀ ▲ ▼ ▶, or Reset. The column offset also moves the collapsed tab; the bar offset is greyed out while "Beside minimap" is on. The panel moves right away, and both are remembered per player.
+    - Pollution, Table view: the graph is now "Cloud and enemies", three strips on one time axis. Pollution on surface (dashed where it's estimated backwards from today's total and the game's statistics, solid once recorded), cloud size in chunks with the spawners inside it, and pollution absorbed by spawners with a red mark for every enemy group that set off. Labels beside each strip give the current value, an estimate of biters sent per minute, and the last group with a map button.
+    - Pollution, Table view: a one-line assessment above the strips (cloud growing or shrinking, nests absorbing, the next nest, attack pressure, groups in the last hour), coloured green, amber or red.
+    - Cloud size, spawners in the cloud and enemy groups aren't kept by the game, so Production Plus records them in the background on planets with a pollutant (a few hundred chunks per tick); they fill in from when this version is installed.
+    - Pollution, Columns view: the Net graph shows the balance as a thick line (red while the cloud grows, green while it shrinks) around a zero line, with emitted and absorbed as thin lines. It now has full history from the game's statistics instead of starting empty when the window opens. Dropped the on-surface and spawner lines here (they're in the Table view).
+  Bugfixes:
+    - Logistics traffic panel: the routes list and the area details kept jumping back to the top when the number of routes changed or a row changed colour. Rows are now added, removed and updated in place, so the scroll position stays. The same applies to the Logistics tab's sub-tabs.
+    - Power tab read the network's power in the wrong unit (a 100 MW grid showed as watts). /pp-power-check prints the raw readings.
+    - Power tab kept showing the previous planet's networks, groups and graphs after switching planets until its next rescan; it now rescans the new planet right away.
+---------------------------------------------------------------------------------------------------
 Version: 0.3.1
 Date: 2026-11-29
   Bugfixes:
