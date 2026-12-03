@@ -11,6 +11,8 @@ Production Plus replaces the production window (same hotkey, same button) with a
 
 **[▶ Watch the 13-minute 0.3.0 demo (MP4)](media/demo.mp4)**
 
+**New in 0.3.5:** a **Belt walk tool** that marks everything feeding a belt; provider traces that go **through chests, balancers and undergrounds** and update the moment you change a belt; requester chests that **group by where they stand**, with a meter segment per chest and a **chest picker** in the details; an overlay that can **stay up after you close the map**; a **UI Tweaks** section to size the Production Plus window (85% to whatever fits your screen) and every overlay panel, with four loadouts; and robot **research bonuses** in the Logistics tab.
+
 **New in 0.3.3:** the Power tab's third graph is now **Production vs demand**, with brownouts shaded red and full history the moment it opens.
 
 **New in 0.3.2:** **power groups** (blocks of similar buildings that actually draw power, with adjustable cut-offs) on the map and in the Power tab, which moves to the Table view with three graphs; a **Cloud and enemies** graph and a one-line assessment in the Pollution Table view; a Pollution Net graph with full history; and more control over the map overlay panel (hide it, keep it beside the minimap, tuck it away, nudge it into place).
@@ -148,6 +150,12 @@ Five sub-tabs, each with four summary numbers, a table and an explanation of the
 - **Requests:** what's missing, what's delivered and made, the cause, and how many of the machine that makes it (assembler, furnace, foundry…) to add.
 - **Storage:** fill per chest, and items nothing requests and where they are.
 
+**Research bonuses** `0.3.5`: the Bots sub-tab also shows your robot speed, cargo and battery research, and each tile's tooltip lists what every logistic robot type in the network goes from and to. Every summary tile now explains how its number is worked out when you hover it.
+
+![Logistics: research tiles](media/33-research-tiles.webp)
+
+![Logistics: Bots with research](media/32-logistics-research.webp)
+
 ![Logistics: Bots](media/22-logistics-bots.webp)
 
 ![Logistics: Flow](media/23-logistics-flow.webp)
@@ -159,13 +167,30 @@ Five sub-tabs, each with four summary numbers, a table and an explanation of the
 ### Logistics traffic overlay `0.3.0`
 The robot deliveries on the map, at a glance.
 - **Requester blocks** are grouped by what they request, so a block shows up even when nothing reaches it. A bar shows how full the requests are: yellow when the bots are short, red when the network doesn't have enough.
+- **Chests that stand together form one area** `0.3.5`, whatever they hold: a gap of up to 3 tiles joins them (requesters and providers alike), and chests with the same requests still join up to 16 tiles apart. The box hugs its chests, and a requester area's bar is a **meter with one segment per chest**, each filled to that chest's own requests in its own colour.
 - **Provider chests** are traced back over inserters, loaders and belts to the machines that feed them, and grouped by those machines. *Belt walk length* in the settings sets how far it follows a belt.
 - **Routes** are lines between ports on the areas' borders, coloured by item, in three weights by items per minute, with dots moving in the direction of travel.
 - **Click a line, an area or a chest** to see its chests: a comb connects the port to every chest it serves, the other routes fade back, and a label shows the item and rate.
+- **Overlapping boxes** `0.3.5`: the first click picks the smallest box under the cursor and each further click on the same spot steps to the next, like the power overlay. Clicking a chest of the selected box (or its meter segment) picks that chest: it's outlined in its own colour and the rest of the area steps back, without moving the view. **Shift-click** opens the building under the cursor; a plain click never does.
 - **Details:** click an area to see each item's fill, what's on the way, what's stored in the network and where, whether it's short because not enough is made or because the bots aren't bringing it fast enough, which machines feed it, and what to do about it. For providers it shows the machines behind them, how many are running and why the others are idle.
+- **Chest picker** `0.3.5`: in an area's details, arrows and a list step through All chests and each chest (number, contents and how full it is). With one chest picked, the details are about that chest only. Click the name at the top to centre the map on it, keeping your zoom.
 - **Stay in map view** lets you zoom in close without switching to the world view; **Show in world view** keeps the overlay when you do.
+- **Keep after closing the map** `0.3.5`: the overlay stays on in the normal view, on whatever planet you're on, until you turn it off. Outside the map it only shows (clicks go to the game), and its panel stays beside the minimap with its collapse button.
+- Overlays stay open when you open a building or chest `0.3.5`.
 
 It only redraws what changed, and only moves the dots that are on screen.
+
+![Chest picker](media/34-chest-picker.webp)
+
+![One area, one meter segment per chest](media/35-chest-meter.webp)
+
+### Belt walk tool and provider traces `0.3.5`
+A third button in the traffic options picks up the **Belt walk tool** (a white cross).
+- **Click a belt** to mark everything feeding it, walking backwards up the belt through undergrounds, splitters and balancers, every branch that feeds it. **Shift-click** two belts to mark just the stretch between them, and **right-click** to unmark. Marked belts show as a bold cyan line with port dots at their ends, and they're saved with the map. The settings show how many are marked, with Clear all.
+- **Provider traces** walk marked belts without counting them toward the belt walk length, so a provider at the end of a very long belt still finds its machines. Selecting a provider shows the belts its trace walked in the item's colour.
+- Traces go **through chests in between** (provider ← chest ← machines), at most 2 chests deep, following only the items found on the belt and in the provider, so a filter splitter is respected.
+- Traces and the tool cross **scripted belt balancers** (Belt Balancer 2/3, Better Belt Balancer and similar) as one hop, and **underground belts** whichever end they reach first, modded ones included.
+- **Belt changes update right away:** building, rotating, flipping or removing a belt piece redoes the traces running past it, and a new piece that feeds a marked belt (side-loads included) joins the mark.
 
 ![Traffic overlay](media/26-traffic-overlay.webp)
 
@@ -184,7 +209,20 @@ The gear button at the end of the control row opens the settings:
 
 Since 0.3.2 the settings are grouped by what they affect. All are saved per player and follow you across saves.
 
+**UI Tweaks** `0.3.5`: a collapsible section for everything that positions or sizes the UI, grouped by where it shows.
+- **Production Plus window width and height**, in percent of the standard size, from 85% / 80% up to what fits your screen. Everything fills the window at any size: graphs, lists, cells, Logistics tiles and panes, Pollution strips and the Vulcanus map. Text and buttons keep their size.
+- **Overlay panel** in each position (map view, beside the minimap, map closed): button size (20–80 px), map bar width, and offsets for the panel and its option box. Nudges move 4 px, 1 px with Ctrl, 20 px with Shift.
+- **Four loadouts** save and load every tuning value, and **Reset all** puts them back after a confirmation.
+- The settings window scrolls, updates in place and remembers where you drag it.
+
+![UI Tweaks](media/30-ui-tweaks.webp)
+
+![Production Plus window at 85%](media/31-window-size.webp)
+
 ![Settings and graph scale](media/13-settings-graph-scale.gif)
+
+### The window stays put `0.3.5`
+The Production Plus window stays open when you open or close the map. Esc and its close button still close it, and a "show on map" button inside it still closes it on purpose.
 
 ### Vanilla is one click away `0.1.0`
 The **Vanilla view** button opens the original window, which has its own button to come straight back. Window mode in the settings lets you choose:

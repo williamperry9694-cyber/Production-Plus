@@ -180,6 +180,9 @@ local function migrate()
   end
   -- prototypes may have changed: translate again when needed
   storage.tr, storage.tr_queue, storage.tr_ids = nil, nil, nil
+  -- traces from the old version may have stopped early: redo them (kept in use until replaced)
+  for _, r in pairs(storage.lg_trace or {}) do r.t = -1e9 end
+  storage.lg_tq_set, storage.lg_mark_lines = {}, nil
   storage.pscan_run = nil   -- scans restart; finished results are kept
 
   for index, st in pairs(storage.players) do
@@ -1012,7 +1015,8 @@ local function seg_style(g, si)
   return { r = base.r * 0.3, g = base.g * 0.3, b = base.b * 0.3 }, 1
 end
 
-local ICN = { PX = 20, GAP = 6, SPACING = 21 }
+local ICN = { PX = 20, GAP = 6, SPACING = 21,
+  CELL_W = 270, CELL_MIN = 220, CELL_COLS = 2 }   -- (also the Columns view cells: width, narrowest, columns)
 
 local function icon_sprite(st, desc)
   if desc.sprite then
@@ -1639,14 +1643,14 @@ end
 local function new_cell(t)
   local box = t.add { type = "frame", style = "pp_cell" }
   local cell = box.add { type = "flow", direction = "horizontal" }
-  cell.style.width = 270
+  cell.style.width = ICN.CELL_W or 270
   cell.style.height = 48
   cell.style.vertical_align = "center"
   cell.style.horizontal_spacing = 8
   cell.style.left_padding = 4
   local b = cell.add { type = "sprite-button", style = "slot_button", raise_hover_events = true }
   local bar = cell.add { type = "progressbar", value = 0 }
-  bar.style.width = 110
+  bar.style.width = math.max(40, (ICN.CELL_W or 270) - 160)
   bar.style.color = CLR.BAR_IDLE
   local l = cell.add { type = "label" }
   l.style.width = 90
@@ -1879,12 +1883,15 @@ local function build_panel(parent, player, st, panel, slot, title)
   panel_header(f, st, panel, title)
   add_camera(f, player, st, slot, panel)
   local sp = f.add { type = "scroll-pane", name = "pp_sp", style = "statistics_scroll_pane", vertical_scroll_policy = "auto-and-reserve-space", horizontal_scroll_policy = "never" }
-  sp.style.height = 560
+  -- (the vanilla statistics style has its own fixed width: match the panel's, so the panel
+  -- narrows and widens with the window)
+  sp.style.width = GRAPH_W
+  sp.style.height = TG.LIST_H
   if st.kind == "pollution" and panel == "net" then
-    sp.style.height = 560 - PL.SUMMARY_H
+    sp.style.height = TG.LIST_H - PL.SUMMARY_H
     PL.build_summary(f, st, sp)
   end
-  local t = sp.add { type = "table", name = "pp_t", column_count = 2 }
+  local t = sp.add { type = "table", name = "pp_t", column_count = ICN.CELL_COLS or 2 }
   t.style.horizontal_spacing = 8
   t.style.vertical_spacing = 8
   st.views[slot] = { panel = panel, table = t, cells = {}, keys = {}, max = 0, kind = "cell" }
@@ -1943,7 +1950,7 @@ local function build_table(parent, player, st)
   hl({ "production-plus.surplus" }, TG.METER_ROOM - 4, "left")
 
   local sp = f.add { type = "scroll-pane", style = "pp_table_scroll", vertical_scroll_policy = "auto-and-reserve-space", horizontal_scroll_policy = "never" }
-  sp.style.height = TG.TABLE_H - 36 - 200 - 32
+  sp.style.height = TG.TABLE_H - 36 - GRAPH_H - 32
   sp.style.width = TG.TABLE_W
   local t = sp.add { type = "table", column_count = 1 }
   t.style.vertical_spacing = 8
@@ -2217,6 +2224,64 @@ PW.POLES_PER_TICK = 400      -- the scan is spread over ticks
 PW.ALL = "__all__"
 PW.NUM, PW.SAT, PW.STORE, PW.CHARGE, PW.EMPTY, PW.BTNS = 120, 110, 150, 180, 90, 96
 PW.NAME = TG.ROW_INNER_W - (PW.NUM * 2 + PW.SAT + PW.STORE + PW.CHARGE + PW.EMPTY + PW.BTNS) - 7 * TG.COL_GAP
+
+-- UI Tweaks: window width / height in percent of the standard 1692 x 796. The width goes to
+-- the graphs and the table's name column, the height to the lists; text and buttons keep
+-- their size. Set from the player's settings before the window is built or refreshed.
+TG.BASE_W, TG.BASE_H, TG.BASE_LIST, TG.BASE_GRAPH_H = 1692, 796, 560, 200
+TG.SIZE = { MIN_W = 85, MIN_H = 80, MAX = 200, STEP = 5, BIG = 25, FINE = 1 }
+TG.CHROME_W, TG.CHROME_H = 28, 150   -- the window's frame, title bar, time buttons and tabs around the content (measured)
+TG.LIST_H = TG.BASE_LIST
+function TG.pct(player, key)
+  local v = 100
+  pcall(function() v = player.mod_settings[key].value end)
+  return tonumber(v) or 100
+end
+function TG.resize(player)
+  local W = math.floor(TG.BASE_W * TG.pct(player, "pp-win-w") / 100 + 0.5)
+  local H = math.floor(TG.BASE_H * TG.pct(player, "pp-win-h") / 100 + 0.5)
+  if W == TG.TABLE_W and H == TG.TABLE_H then return end
+  TG.TABLE_W, TG.TABLE_H = W, H
+  TG.ROW_INNER_W = W - 8 - TG.SCROLLBAR_W - TG.ROW_LEFT_PAD - TG.ROW_RIGHT_PAD
+  TG.COL_ITEM = TG.ROW_INNER_W - (TG.COL_NUM * 6 + TG.COL_PCT + TG.COL_BAR) - 8 * TG.COL_GAP
+  PW.NAME = TG.ROW_INNER_W - (PW.NUM * 2 + PW.SAT + PW.STORE + PW.CHARGE + PW.EMPTY + PW.BTNS) - 7 * TG.COL_GAP
+  GRAPH_W = math.floor((W - 24) / 3)   -- Columns view: three panels, two 12 px gaps
+  -- height: graphs and lists grow together, so the window keeps its proportions
+  local k = H / TG.BASE_H
+  GRAPH_H = math.floor(TG.BASE_GRAPH_H * k + 0.5)
+  TG.LIST_H = H - 36 - GRAPH_H
+  -- Columns view cells: as many columns as fit (at least 220 px each), sharing the width
+  local avail = GRAPH_W - 8
+  local cols = math.max(1, math.floor((avail + 8) / (ICN.CELL_MIN + 8)))
+  ICN.CELL_COLS = cols
+  ICN.CELL_W = math.floor((avail - 8 * (cols - 1)) / cols)
+  -- Pollution strips and the Vulcanus territory map follow the height
+  PL.STRIP.H0, PL.STRIP.LAST_H0 = PL.STRIP.H0 or PL.STRIP.H, PL.STRIP.LAST_H0 or PL.STRIP.LAST_H
+  PL.STRIP.H = math.floor(PL.STRIP.H0 * k + 0.5)
+  PL.STRIP.LAST_H = math.floor(PL.STRIP.LAST_H0 * k + 0.5)
+  if EV.V then
+    EV.V.MAP_H0 = EV.V.MAP_H0 or EV.V.MAP_H
+    EV.V.MAP_H = math.floor(EV.V.MAP_H0 * k + 0.5)
+  end
+  -- Logistics sub-tabs: the two panes share the width in the same proportion
+  if LG.SUB then
+    LG.SUB.TILE_W0 = LG.SUB.TILE_W0 or LG.SUB.TILE_W
+    LG.SUB.TILE_W = math.floor(LG.SUB.TILE_W0 * W / TG.BASE_W)
+    LG.SUB.LW0, LG.SUB.RW0 = LG.SUB.LW0 or LG.SUB.LW, LG.SUB.RW0 or LG.SUB.RW
+    LG.SUB.LW = math.floor(LG.SUB.LW0 * W / TG.BASE_W)
+    LG.SUB.RW = math.floor(LG.SUB.RW0 * W / TG.BASE_W)
+  end
+end
+-- Largest percentages that still fit the player's screen.
+function TG.max_pct(player)
+  local mw, mh = TG.SIZE.MAX, TG.SIZE.MAX
+  pcall(function()
+    local res, sc = player.display_resolution, player.display_scale or 1
+    mw = math.floor(((res.width / sc) - TG.CHROME_W - 8) / TG.BASE_W * 100)
+    mh = math.floor(((res.height / sc) - TG.CHROME_H - 8) / TG.BASE_H * 100)
+  end)
+  return math.max(100, math.min(TG.SIZE.MAX, mw)), math.max(100, math.min(TG.SIZE.MAX, mh))
+end
 PW.FORMAT = 3                -- bump when the saved network data changes shape
 PW.COMPASS = { "E", "SE", "S", "SW", "W", "NW", "N", "NE" }
 PW.GROUP_CELL = 16           -- tiles; power groups: similar buildings in touching cells
@@ -5217,7 +5282,7 @@ function EV.build_stages(f, st, surface, view)
   sec.add { type = "label", style = "caption_label", caption = { "production-plus.evolution-stage" } }
   local BW = TG.TABLE_W - 48 - 16 - EV.LABEL_W - EV.MIX_W - 24
   local sp = sec.add { type = "scroll-pane", style = "pp_table_scroll", vertical_scroll_policy = "auto", horizontal_scroll_policy = "never" }
-  sp.style.maximal_height = TG.TABLE_H - 36 - 200 - 200 - 40
+  sp.style.maximal_height = TG.TABLE_H - 36 - GRAPH_H - 200 - 40
   sp.style.width = TG.TABLE_W - 48
   view.lanes, view.bw = {}, BW
   local lines = {}   -- graph: one dashed line per distinct start above 0
@@ -6183,6 +6248,9 @@ end
 function EV.map_click(e)
   local st = get_state(e.player_index)
   if not ((st.vul_map or st.gr_map or st.tr_map) and e.cursor_position) then return end
+  -- over any GUI (a panel, its buttons, an open drop-down list): not a map click. The GUI's
+  -- own click comes on release, a few ticks later, so the tick check below can miss it.
+  if e.in_gui then return end
   st.vul_click = { tick = e.tick, x = e.cursor_position.x, y = e.cursor_position.y }
   storage.vul_clicks = storage.vul_clicks or {}
   storage.vul_clicks[e.player_index] = true
@@ -6229,6 +6297,17 @@ function EV.click_tick(tick)
 end
 
 script.on_event("pp-map-click", EV.map_click)
+script.on_event("pp-map-shift-click", function(e)
+  local player = game.get_player(e.player_index)
+  local st = get_state(e.player_index)
+  if not (player and st.tr_map and player.controller_type == defines.controllers.remote) then return end
+  if e.in_gui then return end
+  if (player.cursor_stack and player.cursor_stack.valid_for_read) or player.cursor_ghost then return end
+  local ent = player.selected
+  if not (ent and ent.valid) then return end
+  st.tr_skip = e.tick   -- on_gui_opened lets this one through
+  pcall(function() player.opened = ent end)
+end)
 
 -- Mouse wheel over the tab's map zooms it (the wheel isn't taken from anything else).
 function EV.wheel(e, dir)
@@ -6552,6 +6631,9 @@ end
 GR.OV = { NAME = "pp_overlay", W = 254, RIGHT = 12, Y = 307, EVERY = 30, BTN = 40, SLOTS = 6, MODE_EVERY = 5 }
 -- world view shows the minimap where the panel sits: the panel turns into a column left of it
 GR.OV.MINI = { TOP = 176, W = 254, RIGHT = 12, GAP = 8 }
+-- map closed (traffic overlay kept on): no remote view title bar, so the minimap sits 40 px
+-- higher, and its frame ~3 px further right (measured in game)
+GR.OV.MINI.OUT = { DX = 10, DY = -56 }   -- (and 16 px more up: bottom level with the minimap's, measured)
 
 -- "map" (chart) or "world" (the minimap is showing).
 -- Cog setting: keep the panel as the column beside the minimap in map view too.
@@ -6561,8 +6643,15 @@ function GR.ov_column(player)
   return v == true
 end
 
+-- Traffic overlay kept on with the map closed: the panel stays up as the column beside the
+-- minimap, with its collapse button.
+function GR.ov_away(player) return LG.tr_away(player, get_state(player.index)) end
+
+-- The column beside the minimap gets the collapse button: cog setting on, or map closed.
+function GR.ov_has_collapse(player) return GR.ov_column(player) or GR.ov_away(player) end
+
 function GR.ov_collapsed(player)
-  if not GR.ov_column(player) then return false end
+  if not GR.ov_has_collapse(player) then return false end
   local v = false
   pcall(function() v = player.mod_settings["pp-ov-collapsed"].value end)
   return v == true
@@ -6611,12 +6700,33 @@ end
 function GR.ov_build(player)
   local old = player.gui.screen[GR.OV.NAME]
   if old and old.valid then old.destroy() end
+  local oldw = player.gui.screen[GR.OV.WING_NAME]
+  if oldw and oldw.valid then oldw.destroy() end
   if GR.ov_hidden(player) then return end
   local st = get_state(player.index)
+  local away = GR.ov_away(player)
   local surface = player.surface
   local mode = GR.ov_mode(player)
   local vert = mode == "world"
-  local f = player.gui.screen.add { type = "frame", name = GR.OV.NAME, direction = "vertical", tags = { surface = surface.name, mode = mode } }
+  local tucked = GR.ov_collapsed(player)
+  local btn = GR.ov_dims(player, GR.ov_which(player))
+  -- world view: the option box is its own element, made first so the column (made next)
+  -- is drawn over it and hides the joint; the column never moves, whatever the box's width
+  -- (map bar too: the box hangs under the bar, its top tucked under the bar's bottom edge)
+  if not tucked then
+    local act0 = GR.ov_active(st)
+    if act0 == "traffic" or act0 == "producers" or act0 == "consumers" then
+      local wing = player.gui.screen.add { type = "frame", name = GR.OV.WING_NAME, direction = "vertical",
+        tags = { k = act0, mode = mode } }
+      wing.style.padding = 2
+      -- map bar: the traffic tools' box reaches the bar's right edge (measured in game)
+      if act0 == "traffic" and not vert then wing.style.right_padding = 2 + GR.OV.BAR.RIGHT_PAD end
+      if act0 == "traffic" then GR.ov_opts(wing, st, vert and "horizontal" or "vertical", player)
+      else GR.ov_pmin(wing, player, act0, true) end
+    end
+  end
+  local f = player.gui.screen.add { type = "frame", name = GR.OV.NAME, direction = "vertical", tags = { surface = surface.name, mode = mode, btn = btn },
+    style = (not tucked) and "invisible_frame" or nil }
   f.style.padding = vert and { 2, 2, 2, 2 } or { 8, 2, 8, 2 }
   if not vert then
     f.style.width = GR.OV.W
@@ -6626,7 +6736,7 @@ function GR.ov_build(player)
   local pending = storage.ov_wait and storage.ov_wait[player.index]
   if GR.ov_collapsed(player) then
     -- tucked behind the minimap: a narrow tab to pull it back out, and a dot while an overlay is on
-    f.tags = { surface = surface.name, mode = mode, collapsed = true }
+    f.tags = { surface = surface.name, mode = mode, collapsed = true, btn = btn }
     f.style.padding = { 4, 0, 4, 2 }
     local b = f.add { type = "button", caption = "◀", tags = { pp = "ov_collapse", v = false },
       tooltip = { "production-plus.ov-expand-tooltip" } }
@@ -6644,11 +6754,36 @@ function GR.ov_build(player)
   end
   local traffic = active == "traffic"
   local power = active == "producers" or active == "consumers"
+  -- only the buttons and the option boxes show: the panel itself has no background,
+  -- the slots get their own frame (same size and place as the panel had)
+  f.style.padding = 0
+  if not vert then
+    f.style.width = GR.OV.BAR.W
+  end
+  local column = vert and GR.ov_has_collapse(player)
+  local slotbox
+  if not vert then
+    slotbox = f.add { type = "frame", direction = "vertical" }
+    -- same 2 px padding as the world-view column, so both have the same border
+    slotbox.style.padding = 2
+    slotbox.style.width = GR.OV.BAR.W
+    slotbox.style.horizontal_align = "center"
+  end
   -- world view: [options] [column of slots], the options beside their slot
-  local body = f
-  if vert and GR.ov_column(player) then
+  local body = slotbox or f
+  local inner   -- the column's own frame (world view)
+  if vert then
+    body = f.add { type = "flow", direction = "horizontal" }
+    body.style.horizontal_spacing = 0
+    -- the wing's frame starts level with the column's frame, one slot row per slot above
+    local box = body.add { type = "frame", direction = "vertical" }
+    box.style.padding = 2
+    inner = box.add { type = "flow", direction = "vertical" }
+    inner.style.vertical_spacing = 0
+  end
+  if column then
     -- collapse button above the column, right-aligned over the slots
-    local top = f.add { type = "flow", direction = "horizontal" }
+    local top = inner.add { type = "flow", direction = "horizontal" }
     local push = top.add { type = "empty-widget" }
     push.style.horizontally_stretchable = true
     local b = top.add { type = "button", caption = "▶", tags = { pp = "ov_collapse", v = true },
@@ -6659,28 +6794,10 @@ function GR.ov_build(player)
     b.style.minimal_width = 0
     b.style.font = "default-small"
   end
-  if vert then
-    body = f.add { type = "flow", direction = "horizontal" }
-    body.style.horizontal_spacing = 0
-    if power then
-      local left = body.add { type = "flow", direction = "vertical" }
-      left.style.vertical_spacing = 0
-      local slot = active == "producers" and 3 or 4
-      local pad = left.add { type = "empty-widget" }
-      pad.style.height = (slot - 1) * GR.OV.BTN
-      GR.ov_pmin(left, player, active, true)
-    elseif traffic then
-      local left = body.add { type = "flow", direction = "vertical" }
-      left.style.vertical_spacing = 0
-      local pad = left.add { type = "empty-widget" }
-      pad.style.height = (GR.OV.SLOTS - 1) * GR.OV.BTN
-      pad.style.width = 2 * GR.OV.BTN
-      GR.ov_opts(left, st, "horizontal")
-    end
-  end
   -- dark inset behind the buttons, like the vanilla toggle grid: exactly 6 slots
-  local ok, inset = pcall(body.add, { type = "frame", style = "slot_button_deep_frame", direction = vert and "vertical" or "horizontal" })
-  if not ok then inset = body.add { type = "frame", style = "inside_deep_frame", direction = vert and "vertical" or "horizontal" } end
+  local holder = inner or body
+  local ok, inset = pcall(holder.add, { type = "frame", style = "slot_button_deep_frame", direction = vert and "vertical" or "horizontal" })
+  if not ok then inset = holder.add { type = "frame", style = "inside_deep_frame", direction = vert and "vertical" or "horizontal" } end
   inset.style.padding = 0
   inset.style.width = vert and GR.OV.BTN or GR.OV.SLOTS * GR.OV.BTN
   inset.style.height = vert and GR.OV.SLOTS * GR.OV.BTN or GR.OV.BTN
@@ -6699,25 +6816,43 @@ function GR.ov_build(player)
     end
     b.style.size = GR.OV.BTN
     if d.k == "territory" then b.enabled = EV.has_territories(surface) end
+    if away and d.k ~= "traffic" then
+      b.enabled = false
+      b.tooltip = { "", { "production-plus.ov-" .. d.k }, "\n", { "production-plus.ov-tr-off-map" } }
+    end
   end
-  if power and not vert then
-    -- the cut-off for this overlay, under the buttons
-    GR.ov_pmin(f, player, active, false)
-  end
-  if traffic and not vert then
-    -- traffic options, in a column under the traffic button (the last slot)
-    local opt = f.add { type = "flow", direction = "horizontal" }
-    opt.style.horizontal_spacing = 0
-    local pad = opt.add { type = "empty-widget" }
-    pad.style.width = (GR.OV.SLOTS - 1) * GR.OV.BTN
-    GR.ov_opts(opt, st, "vertical")
-  end
+  -- map bar: the slots sit centred in their frame; what hangs under them is placed by hand
+  -- (the invisible panel doesn't centre its children)
+  local slot0 = math.floor((GR.OV.W - GR.OV.SLOTS * GR.OV.BTN) / 2)
+
   if pending then
-    local status = f.add { type = "label", caption = { "production-plus.ov-scanning" } }
+    local status = (slotbox or inner or f).add { type = "label", caption = { "production-plus.ov-scanning" } }
     status.style.font_color = CLR.LABEL
-    if vert then status.style.maximal_width = (traffic and 3 or 1) * GR.OV.BTN; status.style.single_line = false end
+    if vert then status.style.maximal_width = (traffic and 4 or 1) * GR.OV.BTN; status.style.single_line = false end
   end
   GR.ov_place(player, f)
+end
+
+-- The option boxes sit in a frame like the panel's, pulled under the panel's edge so the two
+-- borders overlap and read as one frame. side: "right" (world view) or "top" (map bar).
+GR.OV.OVERLAP = 4
+GR.OV.WING_NAME = "pp_overlay_wing"
+-- map bar: its height (8 + 40 + 8 padding, plus the frame's border) and how far an option
+-- box's content sits in from its own edge (2 padding plus border); measured in game
+GR.OV.BAR = { INSET = 6.3, TUCK = 6, RIGHT_PAD = 2.5 }
+-- flush with the vanilla panel above: starts 2.5 px left of GR.OV.W's spot, 2.5 px wider (measured in game)
+GR.OV.BAR.W = GR.OV.W + 2.5
+GR.OV.BAR.H = GR.OV.BTN + 4 + 3                    -- 2 px padding plus the frame's border (measured)
+GR.OV.BAR.SHIFT = -2.5
+GR.OV.BAR.SLOT0 = (GR.OV.BAR.W - GR.OV.SLOTS * GR.OV.BTN) / 2   -- the buttons are centred in it
+GR.OV.TUCK = 2    -- px the world-view option box reaches under the column (its border hides there; measured in game)
+function GR.ov_wing(parent, side)
+  local w = parent.add { type = "frame", direction = "vertical" }
+  w.style.padding = 2
+  pcall(function()
+    if side == "right" then w.style.right_margin = -GR.OV.OVERLAP else w.style.top_margin = -GR.OV.OVERLAP end
+  end)
+  return w
 end
 
 -- Power producers / consumers: smallest group shown, typed in MW or stepped by 5.
@@ -6754,8 +6889,11 @@ function GR.ov_pmin(parent, player, what, side)
   return fields
 end
 
--- The two traffic toggles (stay in map view, show in world view).
-function GR.ov_opts(parent, st, dir)
+-- The traffic options: stay in map view, show in world view, Belt walk tool, keep after
+-- closing the map. While the overlay is kept on outside the map only the last one works.
+GR.OV.TR_OPTS = 4
+function GR.ov_opts(parent, st, dir, player)
+  local away = player and LG.tr_away(player, st)
   local ok2, col = pcall(parent.add, { type = "frame", style = "slot_button_deep_frame", direction = dir })
   if not ok2 then col = parent.add { type = "frame", style = "inside_deep_frame", direction = dir } end
   col.style.padding = 0
@@ -6763,18 +6901,66 @@ function GR.ov_opts(parent, st, dir)
   for _, o in ipairs({
     { k = "tr_lock", on = st.tr_lock, sprites = { "utility/map", "utility/questionmark" } },
     { k = "tr_world", on = st.tr_world, sprites = { "utility/search", "utility/search_icon", "utility/questionmark" } },
+    { k = "tr_tool", on = false, sprites = { "item/pp-belt-walk-tool", "item/transport-belt", "utility/questionmark" } },
+    { k = "tr_keep", on = st.tr_keep, sprites = { "utility/pin", "utility/track_button", "utility/questionmark" } },
   }) do
+    local off = away and o.k ~= "tr_keep"
+    local tip = off and { "", { "production-plus.ov-" .. o.k }, "\n", { "production-plus.ov-tr-off-map" } }
+      or { "", { "production-plus.ov-" .. o.k }, "\n", { "production-plus.ov-" .. o.k .. "-tooltip" } }
     local okb, b = pcall(col.add, { type = "sprite-button", style = o.on and "yellow_slot_button" or "slot_button",
-      sprite = pick_sprite(table.unpack(o.sprites)), tags = { pp = o.k },
-      tooltip = { "", { "production-plus.ov-" .. o.k }, "\n", { "production-plus.ov-" .. o.k .. "-tooltip" } } })
-    if okb then b.style.size = GR.OV.BTN end
+      sprite = pick_sprite(table.unpack(o.sprites)), tags = { pp = o.k }, tooltip = tip })
+    if okb then
+      b.style.size = GR.OV.BTN
+      if off then b.enabled = false end
+    end
   end
 end
 
 -- Cog setting: nudge the panel (all layouts) by a few pixels, before UI scale.
-GR.OV.NUDGE = { STEP = 4, BIG = 20, MAX_X = 400, MAX_Y = 600 }
+GR.OV.NUDGE = { STEP = 4, BIG = 20, FINE = 1, MAX_X = 400, MAX_Y = 600 }
 -- Two offsets: "col" (the column beside the minimap and its collapsed tab), "bar" (map view bar).
-GR.OV.OFFSET = { col = { "pp-ov-dx", "pp-ov-dy" }, bar = { "pp-ov-mx", "pp-ov-my" } }
+-- "out": the column (and its tab) while the map is closed with the traffic overlay kept on.
+GR.OV.OFFSET = { col = { "pp-ov-dx", "pp-ov-dy" }, bar = { "pp-ov-mx", "pp-ov-my" }, out = { "pp-ov-ox", "pp-ov-oy" },
+  -- the option box, measured from where it sits against the panel
+  wbar = { "pp-ov-wbx", "pp-ov-wby" }, wcol = { "pp-ov-wcx", "pp-ov-wcy" } }
+
+-- UI Tuning: slot button size per position (px before UI scale), and the map bar's extra width.
+GR.OV.SIZE = { MIN = 20, MAX = 80, DEF = 40, STEP = 1, BIG = 5, KEY = { bar = "pp-ov-sz-bar", col = "pp-ov-sz-col", out = "pp-ov-sz-out" } }
+GR.OV.BARW = { MIN = -100, MAX = 100, STEP = 1, BIG = 5 }
+GR.OV.W0 = GR.OV.W   -- the bar's left edge stays where the 40 px bar's is
+
+-- Which position the panel is in: "bar" (map bar), "col" (beside the minimap), "out" (map closed).
+function GR.ov_which(player, tags)
+  local side
+  if tags then side = tags.collapsed or tags.mode == "world"
+  else side = GR.ov_collapsed(player) or GR.ov_mode(player) == "world" end
+  if not side then return "bar" end
+  return player.controller_type == defines.controllers.remote and "col" or "out"
+end
+
+function GR.ov_size(player, which)
+  local v = GR.OV.SIZE.DEF
+  pcall(function() v = player.mod_settings[GR.OV.SIZE.KEY[which]].value end)
+  return v or GR.OV.SIZE.DEF
+end
+
+function GR.ov_barw(player)
+  local v = 0
+  pcall(function() v = player.mod_settings["pp-ov-barw"].value end)
+  return v or 0
+end
+
+-- Set the panel's measurements for one position (everything else is derived from them).
+function GR.ov_dims(player, which)
+  local b = GR.ov_size(player, which)
+  local O = GR.OV
+  O.BTN = b
+  O.W = O.SLOTS * b + 14
+  O.BAR.W = O.W + 2.5 + (which == "bar" and GR.ov_barw(player) or 0)
+  O.BAR.H = b + 4 + 3
+  O.BAR.SLOT0 = (O.BAR.W - O.SLOTS * b) / 2
+  return b
+end
 function GR.ov_offset(player, which)
   local k = GR.OV.OFFSET[which or "col"]
   local dx, dy = 0, 0
@@ -6784,18 +6970,54 @@ function GR.ov_offset(player, which)
 end
 
 function GR.ov_place(player, f)
+  local which = GR.ov_which(player, f.tags)
+  GR.ov_dims(player, which)
   GR.ov_place_base(player, f)
-  local which = (f.tags.collapsed or f.tags.mode == "world") and "col" or "bar"
   local dx, dy = GR.ov_offset(player, which)
+  local sc = player.display_scale or 1
   if dx ~= 0 or dy ~= 0 then
-    local sc = player.display_scale or 1
     local l = f.location
     local x, y = l.x or l[1], l.y or l[2]
     f.location = { x + math.floor(dx * sc), y + math.floor(dy * sc) }
   end
+  local wing = player.gui.screen[GR.OV.WING_NAME]
+  if wing and wing.valid then
+    local l = f.location
+    local x, y = l.x or l[1], l.y or l[2]
+    local k = wing.tags.k
+    local slot = k == "traffic" and GR.OV.SLOTS or (k == "producers" and 3 or 4)
+    if f.tags.mode == "world" then
+      -- level with its slot, its right edge tucked under the column
+      local top = (GR.ov_has_collapse(player) and 20 or 0) + (slot - 1) * GR.OV.BTN
+      local w = (k == "traffic" and GR.OV.TR_OPTS * GR.OV.BTN or GR.OV.PMIN_W) + 4
+      local wx, wy = GR.ov_offset(player, "wcol")
+      wing.location = { math.floor(x - (w - GR.OV.TUCK - wx) * sc), math.floor(y + (top + wy) * sc) }
+    else
+      -- map bar: under the bar, its top tucked under the bar's bottom edge; the traffic
+      -- tools line up with the traffic slot, the Min/Max box is centred
+      local B = GR.OV.BAR
+      local wx
+      if k == "traffic" then
+        wx = x + (B.SLOT0 + (GR.OV.SLOTS - 1) * GR.OV.BTN - B.INSET) * sc
+      else
+        wx = x + (B.W - (GR.OV.PMIN_W + 2 * B.INSET)) / 2 * sc
+      end
+      local ox, oy = GR.ov_offset(player, "wbar")
+      wing.location = { math.floor(wx + ox * sc), math.floor(y + (B.H - B.TUCK + oy) * sc) }
+    end
+  end
 end
 
 function GR.ov_place_base(player, f)
+  GR.ov_place_base0(player, f)
+  if (f.tags.collapsed or f.tags.mode == "world") and player.controller_type ~= defines.controllers.remote then
+    local sc, O = player.display_scale or 1, GR.OV.MINI.OUT
+    local l = f.location
+    f.location = { (l.x or l[1]) + math.floor(O.DX * sc), (l.y or l[2]) + math.floor(O.DY * sc) }
+  end
+end
+
+function GR.ov_place_base0(player, f)
   local sc = player.display_scale or 1
   local res = player.display_resolution
   if f.tags.collapsed then
@@ -6806,17 +7028,245 @@ function GR.ov_place_base(player, f)
     local M = GR.OV.MINI
     local act = GR.ov_active(get_state(player.index))
     local w = GR.OV.BTN + 4
-    if act == "traffic" then w = w + 2 * GR.OV.BTN
-    elseif act == "producers" or act == "consumers" then w = w + GR.OV.PMIN_W end
+    -- (the option box is a separate element: the column's place doesn't depend on it)
     f.location = { math.floor(res.width - (M.RIGHT + M.W + M.GAP + w) * sc), math.floor(M.TOP * sc) }
   else
-    f.location = { math.floor(res.width - (GR.OV.W + GR.OV.RIGHT) * sc), math.floor(GR.OV.Y * sc) }
+    -- the bar hugs its buttons now: same buttons' place as the old, wider bar
+    f.location = { math.floor(res.width - (GR.OV.W0 + GR.OV.RIGHT - GR.OV.BAR.SHIFT) * sc), math.floor(GR.OV.Y * sc) }
   end
+end
+
+-- UI Tuning section of the settings window: subgroups by where the setting shows.
+function GR.ui_tuning(player, st, inner, LW, gscale_row)
+  local shown = not GR.ov_hidden(player)
+  local col_on = GR.ov_column(player)
+  local N = GR.OV.NUDGE
+  local box = inner.add { type = "flow", direction = "vertical" }
+  box.style.left_padding = 8
+  box.style.vertical_spacing = 4
+  local function sub(key)
+    local hd = box.add { type = "label", caption = { "production-plus.tun-" .. key }, tooltip = { "production-plus.tun-" .. key .. "-tooltip" } }
+    hd.style.font = "default-bold"
+    hd.style.top_margin = 4
+    local t = box.add { type = "table", column_count = 2 }
+    t.style.horizontal_spacing = 16
+    t.style.vertical_spacing = 6
+    t.style.left_padding = 8
+    t.style.column_alignments[1] = "middle-left"
+    t.style.column_alignments[2] = "middle-left"
+    return t
+  end
+  local function label(t, key, w)
+    local l = t.add { type = "label", caption = { "production-plus." .. key }, tooltip = { "production-plus." .. key .. "-tooltip" } }
+    l.style.width = w or (LW - 8)
+    return l
+  end
+  local function nudge(t, which, key, live)
+    label(t, key)
+    local orow = t.add { type = "flow", direction = "horizontal" }
+    orow.style.vertical_align = "center"
+    orow.style.horizontal_spacing = 2
+    local dx, dy = GR.ov_offset(player, which)
+    for _, a in ipairs({ { "◀", -1, 0 }, { "▲", 0, -1 }, { "▼", 0, 1 }, { "▶", 1, 0 } }) do
+      local b = orow.add { type = "button", caption = a[1], tags = { pp = "ov_nudge", which = which, dx = a[2], dy = a[3] },
+        tooltip = { "production-plus.ov-nudge-tooltip" } }
+      b.style.width = 28
+      b.style.minimal_width = 0
+      b.style.padding = 0
+      b.enabled = live and ((a[2] < 0 and dx > -N.MAX_X) or (a[2] > 0 and dx < N.MAX_X) or (a[3] < 0 and dy > -N.MAX_Y) or (a[3] > 0 and dy < N.MAX_Y))
+    end
+    local ol = orow.add { type = "label", caption = string.format("%d, %d", dx, dy), tooltip = { "production-plus." .. key .. "-tooltip" } }
+    ol.style.width = 70
+    ol.style.horizontal_align = "center"
+    if not live then ol.style.font_color = CLR.LABEL end
+    local rb = orow.add { type = "button", caption = { "production-plus.ov-offset-reset" }, tags = { pp = "ov_nudge", which = which, reset = true },
+      tooltip = { "production-plus.ov-offset-reset-tooltip" } }
+    rb.style.width = 60
+    rb.style.minimal_width = 0
+    rb.enabled = live and (dx ~= 0 or dy ~= 0)
+  end
+  local function stepper(t, key, value, text, tags_minus, tags_plus, can_minus, can_plus, live)
+    label(t, key)
+    local r = t.add { type = "flow", direction = "horizontal" }
+    r.style.vertical_align = "center"
+    r.style.horizontal_spacing = 4
+    local minus = r.add { type = "button", caption = "-", tags = tags_minus, tooltip = { "production-plus.tun-step-tooltip" } }
+    minus.style.width = 28
+    minus.enabled = live and can_minus
+    local l = r.add { type = "label", caption = text, tooltip = { "production-plus." .. key .. "-tooltip" } }
+    l.style.width = 60
+    l.style.horizontal_align = "center"
+    if not live then l.style.font_color = CLR.LABEL end
+    local plus = r.add { type = "button", caption = "+", tags = tags_plus, tooltip = { "production-plus.tun-step-tooltip" } }
+    plus.style.width = 28
+    plus.enabled = live and can_plus
+  end
+  local function size_row(t, which, live)
+    local v = GR.ov_size(player, which)
+    stepper(t, "tun-size", v, v .. " px", { pp = "ov_size", which = which, dir = -1 }, { pp = "ov_size", which = which, dir = 1 },
+      v > GR.OV.SIZE.MIN, v < GR.OV.SIZE.MAX, live)
+  end
+
+  -- Loadouts: load a slot, or save the current values over one (asks when it isn't empty)
+  do
+    local cur = GR.tun_current(player, st.gscale_now or 100)
+    local t = sub("loadouts")
+    local ll = t.add { type = "label", caption = { "production-plus.tun-load" }, tooltip = { "production-plus.tun-load-tooltip" } }
+    ll.style.width = LW - 8
+    local r = t.add { type = "flow", direction = "horizontal" }
+    r.style.vertical_align = "center"
+    r.style.horizontal_spacing = 2
+    for i = 1, GR.LOADOUTS do
+      local lo = GR.tun_get(player, i)
+      local on = lo and GR.tun_same(cur, lo)
+      local b = r.add { type = "button", style = on and "yellow_slot_button" or "slot_button", caption = tostring(i), tags = { pp = "ui_load", i = i },
+        tooltip = lo and { "", { "production-plus.tun-load-n", i }, "\n", GR.tun_desc(lo) } or { "production-plus.tun-load-empty", i } }
+      b.style.size = 28
+      b.style.padding = 0
+      b.enabled = lo ~= nil
+    end
+    local sl = t.add { type = "label", caption = { "production-plus.tun-save" }, tooltip = { "production-plus.tun-save-tooltip" } }
+    sl.style.width = LW - 8
+    local r2 = t.add { type = "flow", direction = "horizontal" }
+    r2.style.vertical_align = "center"
+    r2.style.horizontal_spacing = 2
+    if st.tun_save_ask then
+      local q = r2.add { type = "label", caption = { "production-plus.tun-save-ask", st.tun_save_ask } }
+      q.style.font = "default-bold"
+      q.style.right_margin = 6
+      local yes = r2.add { type = "button", style = "confirm_button", caption = { "production-plus.tun-save-yes" }, tags = { pp = "ui_save", i = st.tun_save_ask, sure = true } }
+      yes.style.minimal_width = 0
+      local no = r2.add { type = "button", caption = { "production-plus.tun-reset-no" }, tags = { pp = "ui_save_cancel" } }
+      no.style.minimal_width = 0
+    else
+      for i = 1, GR.LOADOUTS do
+        local b = r2.add { type = "button", style = "slot_button", caption = tostring(i), tags = { pp = "ui_save", i = i },
+          tooltip = { "production-plus.tun-save-n", i } }
+        b.style.size = 28
+        b.style.padding = 0
+      end
+    end
+  end
+  -- Production window
+  do
+    local t = sub("window")
+    gscale_row(t)
+    local mw, mh = TG.max_pct(player)
+    for _, d in ipairs({ { "w", "pp-win-w", TG.SIZE.MIN_W, mw }, { "h", "pp-win-h", TG.SIZE.MIN_H, mh } }) do
+      local v = TG.pct(player, d[2])
+      local r = t.add { type = "label", caption = { "production-plus.tun-win-" .. d[1] }, tooltip = { "production-plus.tun-win-" .. d[1] .. "-tooltip" } }
+      r.style.width = LW - 8
+      local row = t.add { type = "flow", direction = "horizontal" }
+      row.style.vertical_align = "center"
+      row.style.horizontal_spacing = 4
+      local minus = row.add { type = "button", caption = "-", tags = { pp = "win_size", k = d[1], dir = -1 }, tooltip = { "production-plus.tun-pct-tooltip" } }
+      minus.style.width = 28
+      minus.enabled = v > d[3]
+      local l = row.add { type = "label", caption = v .. "%", tooltip = { "production-plus.tun-win-" .. d[1] .. "-tooltip" } }
+      l.style.width = 60
+      l.style.horizontal_align = "center"
+      local plus = row.add { type = "button", caption = "+", tags = { pp = "win_size", k = d[1], dir = 1 }, tooltip = { "production-plus.tun-pct-tooltip" } }
+      plus.style.width = 28
+      plus.enabled = v < d[4]
+    end
+  end
+  -- Overlay panel: map view (the bar; not shown while "Beside minimap" is on)
+  local live_bar = shown and not col_on
+  local t = sub("bar")
+  size_row(t, "bar", live_bar)
+  local bw = GR.ov_barw(player)
+  stepper(t, "tun-barw", bw, string.format("%+d px", bw), { pp = "ov_barw", dir = -1 }, { pp = "ov_barw", dir = 1 },
+    bw > GR.OV.BARW.MIN, bw < GR.OV.BARW.MAX, live_bar)
+  nudge(t, "bar", "tun-panel-bar", live_bar)
+  nudge(t, "wbar", "tun-box-bar", live_bar)
+  -- Overlay panel: beside the minimap
+  t = sub("col")
+  size_row(t, "col", shown)
+  nudge(t, "col", "tun-panel-col", shown)
+  nudge(t, "wcol", "tun-box-col", shown)
+  -- Overlay panel: map closed (traffic kept on)
+  t = sub("out")
+  size_row(t, "out", shown)
+  nudge(t, "out", "tun-panel-out", shown)
+
+  local rr = box.add { type = "flow", direction = "horizontal" }
+  rr.style.top_margin = 4
+  local push = rr.add { type = "empty-widget" }
+  push.style.horizontally_stretchable = true
+  if st.tun_confirm then
+    -- second step: ask before wiping every tuning value
+    local q = rr.add { type = "label", caption = { "production-plus.tun-reset-ask" } }
+    q.style.font = "default-bold"
+    q.style.right_margin = 6
+    local yes = rr.add { type = "button", style = "red_button", caption = { "production-plus.tun-reset-yes" }, tags = { pp = "ui_reset_all", sure = true },
+      tooltip = { "production-plus.tun-reset-all-tooltip" } }
+    yes.style.minimal_width = 0
+    local no = rr.add { type = "button", caption = { "production-plus.tun-reset-no" }, tags = { pp = "ui_reset_cancel" } }
+    no.style.minimal_width = 0
+  else
+    local ra = rr.add { type = "button", caption = { "production-plus.tun-reset-all" }, tags = { pp = "ui_reset_all" },
+      tooltip = { "production-plus.tun-reset-all-tooltip" } }
+    ra.style.minimal_width = 0
+  end
+end
+
+-- Every UI Tuning value back to its default.
+GR.TUNING_INTS = { "pp-ov-dx", "pp-ov-dy", "pp-ov-mx", "pp-ov-my", "pp-ov-ox", "pp-ov-oy",
+  "pp-ov-wbx", "pp-ov-wby", "pp-ov-wcx", "pp-ov-wcy", "pp-ov-barw" }
+
+-- Loadouts: 4 slots holding every UI Tuning value, kept in per-player settings.
+GR.LOADOUTS = 4
+GR.TUN_KEYS = { "pp-graph-scale", "pp-win-w", "pp-win-h", "pp-ov-sz-bar", "pp-ov-sz-col", "pp-ov-sz-out" }
+for _, k in ipairs(GR.TUNING_INTS) do GR.TUN_KEYS[#GR.TUN_KEYS + 1] = k end
+
+-- Current UI Tuning values (gscale: the graph scale as shown).
+function GR.tun_current(player, gscale)
+  local t = {}
+  for _, k in ipairs(GR.TUN_KEYS) do
+    local v = 0
+    pcall(function() v = player.mod_settings[k].value end)
+    t[k] = tonumber(v) or 0
+  end
+  t["pp-graph-scale"] = gscale
+  return t
+end
+
+function GR.tun_ser(t)
+  local parts = {}
+  for _, k in ipairs(GR.TUN_KEYS) do parts[#parts + 1] = k .. "=" .. tostring(math.floor(t[k] or 0)) end
+  return table.concat(parts, ";")
+end
+
+-- A saved loadout, or nil when the slot is empty.
+function GR.tun_get(player, i)
+  local raw = ""
+  pcall(function() raw = player.mod_settings["pp-ui-load-" .. i].value end)
+  if type(raw) ~= "string" or raw == "" then return nil end
+  local t = {}
+  for k, v in raw:gmatch("([%w%-]+)=(%-?%d+)") do t[k] = tonumber(v) end
+  return next(t) and t or nil
+end
+
+function GR.tun_same(a, b)
+  if not (a and b) then return false end
+  for _, k in ipairs(GR.TUN_KEYS) do if (a[k] or 0) ~= (b[k] or 0) and b[k] ~= nil then return false end end
+  return true
+end
+
+-- Tooltip text for a slot: what it holds.
+function GR.tun_desc(t)
+  local moved = 0
+  for _, k in ipairs(GR.TUNING_INTS) do if k ~= "pp-ov-barw" and (t[k] or 0) ~= 0 then moved = moved + 1 end end
+  return string.format("Window %d%% x %d%%\nGraph scale %d%%\nButton size: map bar %d, beside minimap %d, map closed %d px\nBar width %+d px\nOffsets moved: %d of 10",
+    t["pp-win-w"] or 100, t["pp-win-h"] or 100, t["pp-graph-scale"] or 100, t["pp-ov-sz-bar"] or 40, t["pp-ov-sz-col"] or 40, t["pp-ov-sz-out"] or 40, t["pp-ov-barw"] or 0,
+    math.floor(moved / 1 + 0.5))
 end
 
 function GR.ov_close(player)
   local f = player.gui.screen[GR.OV.NAME]
   if f and f.valid then f.destroy() end
+  local w = player.gui.screen[GR.OV.WING_NAME]
+  if w and w.valid then w.destroy() end
   if storage.ov_wait then storage.ov_wait[player.index] = nil end
 end
 
@@ -6833,8 +7283,8 @@ function GR.ov_tick(tick)
     local f = player.gui.screen[GR.OV.NAME]
     if GR.ov_hidden(player) then
       -- no panel; an overlay opened from the window ends when you leave the map
-      if f and f.valid then f.destroy() end
-      if full and player.controller_type ~= defines.controllers.remote then
+      if f and f.valid then GR.ov_close(player) end
+      if full and player.controller_type ~= defines.controllers.remote and not GR.ov_away(player) then
         local st = get_state(player.index)
         if GR.ov_active(st) then GR.ov_end(player, st) end
       end
@@ -6843,8 +7293,10 @@ function GR.ov_tick(tick)
       if f and f.valid and player.controller_type == defines.controllers.remote and f.tags.mode ~= GR.ov_mode(player) then
         GR.ov_build(player)
       end
-    elseif player.controller_type == defines.controllers.remote then
-      if not (f and f.valid) or f.tags.surface ~= player.surface.name or f.tags.mode ~= GR.ov_mode(player) then GR.ov_build(player)
+    elseif player.controller_type == defines.controllers.remote or GR.ov_away(player) then
+      -- (map closed with the traffic overlay kept on: the panel stays up beside the minimap)
+      if not (f and f.valid) or f.tags.surface ~= player.surface.name or f.tags.mode ~= GR.ov_mode(player)
+        or f.tags.btn ~= GR.ov_size(player, GR.ov_which(player, f.tags)) then GR.ov_build(player)
       else GR.ov_place(player, f) end
     elseif f and f.valid then
       GR.ov_close(player)
@@ -7517,7 +7969,7 @@ end
 -- that feed them (traced back over inserters, loaders and belts), so a block shows
 -- up even when bots never deliver to it.
 ---------------------------------------------------------------------------
-LG.CL = { LINK = 16, EVERY = 300, TRACE_TTL = 18000, TRACES_PER_STEP = 4 }
+LG.CL = { LINK = 16, NEAR = 3, PAD = 0.5, EVERY = 300, TRACE_TTL = 18000, TRACES_PER_STEP = 4 }
 
 -- Belt walk length (belt pieces followed upstream per provider), a per-player setting.
 LG.BELT = { MIN = 50, MAX = 5000, STEP = 50, DEFAULT = 300 }
@@ -7531,6 +7983,10 @@ end
 function LG.qname(n) return type(n) == "string" and n or (type(n) == "table" and (n.name or n[1])) or nil end
 
 function LG.is_machine(e) return e and e.valid and (e.type == "assembling-machine" or e.type == "furnace") end
+LG.CHEST_TYPES = { container = true, ["logistic-container"] = true, ["linked-container"] = true, ["infinity-container"] = true }
+LG.CHESTS_MAX = 50   -- chests a provider trace goes through on its way to the machines
+LG.CHEST_DEPTH = 2   -- how many chests deep past the provider a trace may go
+LG.ITEM_READS = 300  -- belts near the provider read for the item filter
 LG.BELT_TYPES = { ["transport-belt"] = true, ["underground-belt"] = true, splitter = true, ["linked-belt"] = true,
   loader = true, ["loader-1x1"] = true, ["lane-splitter"] = true }
 
@@ -7555,63 +8011,687 @@ function LG.machine_out(e)
   return out
 end
 
+---------------------------------------------------------------------------
+-- Belt walk tool (0.3.4): marked belts are walked by provider traces without counting
+-- toward the belt walk length. Marks are per surface, keyed by belt unit number.
+---------------------------------------------------------------------------
+LG.BW = { TYPES = { "transport-belt", "underground-belt", "splitter", "linked-belt", "loader", "loader-1x1" },
+  TOOL = "pp-belt-walk-tool", CAP = 20000, EDGES = 4000, W = 12, COLOR = { r = 0.2, g = 0.85, b = 1 }, LINES_TTL = 3600 }
+
+-- Joins consecutive straight segments ({x1, y1, x2, y2}, upstream to downstream) into longer lines.
+function LG.merge_lines(edges)
+  local function key(x, y) return string.format("%.1f,%.1f", x, y) end
+  local out, inn = {}, {}
+  for i, e in ipairs(edges) do
+    local a, b = key(e[1], e[2]), key(e[3], e[4])
+    out[a] = out[a] or {}; out[a][#out[a] + 1] = i
+    inn[b] = inn[b] or {}; inn[b][#inn[b] + 1] = i
+  end
+  local function dir(e)
+    local dx, dy = e[3] - e[1], e[4] - e[2]
+    local l = math.sqrt(dx * dx + dy * dy)
+    if l < 1e-6 then return 0, 0 end
+    return dx / l, dy / l
+  end
+  local function straight(e1, e2)
+    local ax, ay = dir(e1)
+    local bx, by = dir(e2)
+    return math.abs(ax - bx) < 1e-3 and math.abs(ay - by) < 1e-3
+  end
+  -- the single straight edge that continues e at its end (or nil)
+  local function nxt(e)
+    local k = key(e[3], e[4])
+    local o, i = out[k], inn[k]
+    if o and #o == 1 and i and #i == 1 and straight(e, edges[o[1]]) then return o[1] end
+  end
+  local function prv(e)
+    local k = key(e[1], e[2])
+    local o, i = out[k], inn[k]
+    if o and #o == 1 and i and #i == 1 and straight(edges[i[1]], e) then return i[1] end
+  end
+  local used, lines = {}, {}
+  for i0 in ipairs(edges) do
+    if not used[i0] then
+      local h, guard = i0, 0
+      while guard < #edges do
+        local p = prv(edges[h])
+        if not p or used[p] or p == i0 then break end
+        h, guard = p, guard + 1
+      end
+      local e = edges[h]
+      used[h] = true
+      local x1, y1, x2, y2 = e[1], e[2], e[3], e[4]
+      local c = h
+      while true do
+        local nx = nxt(edges[c])
+        if not nx or used[nx] then break end
+        used[nx] = true
+        c = nx
+        x2, y2 = edges[c][3], edges[c][4]
+      end
+      lines[#lines + 1] = { x1, y1, x2, y2 }
+    end
+  end
+  return lines
+end
+
+-- The other end of an underground belt or a linked belt (either end), as a list.
+function LG.bw_pair(b)
+  local list = {}
+  if b.type == "underground-belt" then
+    pcall(function()
+      local nb = b.neighbours
+      if type(nb) == "table" and not nb.valid then
+        for _, x in ipairs(nb) do if x and x.valid then list[#list + 1] = x end end
+      elseif nb and nb.valid then list[#list + 1] = nb end
+    end)
+    if #list == 0 then pcall(function() local x = LG.bw_scan(b); if x then list[1] = x end end) end
+  elseif b.type == "linked-belt" then
+    pcall(function() local nb = b.linked_belt_neighbour; if nb and nb.valid then list[#list + 1] = nb end end)
+  end
+  return list
+end
+
+-- Fallback partner lookup: walk along the underground's axis (ahead for an entrance,
+-- behind for an exit) up to its max distance for the first same-name underground facing
+-- the same way; it pairs if it is the other kind.
+LG.BW_DIRS = { [0] = { 0, -1 }, [4] = { 1, 0 }, [8] = { 0, 1 }, [12] = { -1, 0 } }
+function LG.bw_scan(b)
+  local v = LG.BW_DIRS[b.direction]
+  if not v then return nil end
+  local kind = b.belt_to_ground_type
+  local sgn = (kind == "input") and 1 or -1
+  local max = 10
+  pcall(function() max = b.prototype.max_underground_distance or max end)
+  local p, opp = b.position, (b.direction + 8) % 16
+  for _, sg in ipairs({ sgn, -sgn }) do
+    for i = 1, max + 1 do
+      local at = { p.x + v[1] * sg * i, p.y + v[2] * sg * i }
+      local hit = false
+      for _, e in ipairs(b.surface.find_entities_filtered{ position = at, type = "underground-belt", name = b.name }) do
+        if e.valid and (e.direction == b.direction or e.direction == opp) then
+          if e.belt_to_ground_type ~= kind then return e end
+          hit = true
+        end
+      end
+      if hit then break end
+    end
+  end
+  return nil
+end
+
+-- Loose ends of a set of lines ({ x1, y1, x2, y2 }): points only one line touches. The walk
+-- lanes get a port dot there instead of a square line end.
+LG.BW.PORT = 0.6
+function LG.line_ends(lines)
+  local n, at = {}, {}
+  for _, l in ipairs(lines) do
+    for _, p in ipairs({ { l[1], l[2] }, { l[3], l[4] } }) do
+      local k = string.format("%.2f,%.2f", p[1], p[2])
+      n[k] = (n[k] or 0) + 1
+      at[k] = p
+    end
+  end
+  local out = {}
+  for k, c in pairs(n) do if c == 1 then out[#out + 1] = at[k] end end
+  return out
+end
+
+-- Every belt piece next to b along the belt (both ways, through undergrounds and links).
+-- Scripted belt balancers (Belt Balancer 2/3, Better Belt Balancer and the like): a group of
+-- touching "part" blocks that moves items from the belts pointing into it to the belts leading
+-- out. The game doesn't link those belts, so traces and the Belt walk tool bridge the group.
+LG.BAL = { NAMES = { ["balancer-part"] = true, ["bbb-balancer-part"] = true, ["bbb-lane-balancer-part"] = true }, MAX = 200 }
+function LG.is_bal(e)
+  if not (e and e.valid) then return false end
+  if LG.BAL.NAMES[e.name] then return true end
+  return e.type == "simple-entity-with-force" and e.name:find("balancer", 1, true) ~= nil
+end
+
+function LG.bal_key(x, y) return string.format("%d,%d", math.floor(x), math.floor(y)) end
+
+-- Tiles a belt piece hands items to (out) or takes them from (inp), for touching a balancer.
+function LG.bal_tiles(e, out)
+  local v = LG.BW_DIRS[e.direction]
+  if not v then return {} end
+  local p, sg = e.position, out and 1 or -1
+  local t = e.type
+  if t == "splitter" or t == "lane-splitter" then
+    local px, py = -v[2], v[1]
+    local r = {}
+    for _, k in ipairs({ -0.5, 0.5 }) do r[#r + 1] = { p.x + v[1] * sg + px * k, p.y + v[2] * sg + py * k } end
+    return r
+  elseif t == "underground-belt" then
+    -- an entrance only takes in, an exit only gives out
+    local kind = e.belt_to_ground_type
+    if (out and kind == "input") or (not out and kind == "output") then return {} end
+  elseif t == "loader" or t == "loader-1x1" then
+    local kind = e.loader_type
+    if (out and kind == "input") or (not out and kind == "output") then return {} end
+    local d = t == "loader" and 1.5 or 1
+    return { { p.x + v[1] * sg * d, p.y + v[2] * sg * d } }
+  elseif t == "linked-belt" then
+    return {}
+  end
+  return { { p.x + v[1] * sg, p.y + v[2] * sg } }
+end
+
+-- The balancer part on a tile, if any.
+function LG.bal_at(surface, x, y)
+  local found
+  pcall(function()
+    for _, e in ipairs(surface.find_entities_filtered { position = { math.floor(x) + 0.5, math.floor(y) + 0.5 }, type = "simple-entity-with-force" }) do
+      if LG.is_bal(e) then found = e break end
+    end
+  end)
+  return found
+end
+
+-- Every touching part of the balancer that part belongs to: { set = tile keys, center, box }.
+function LG.bal_group(part)
+  local surface = part.surface
+  local p0 = part.position
+  local set, list, head = { [LG.bal_key(p0.x, p0.y)] = true }, { p0 }, 1
+  local x1, y1, x2, y2 = p0.x, p0.y, p0.x, p0.y
+  while head <= #list and #list < LG.BAL.MAX do
+    local p = list[head]
+    head = head + 1
+    for _, d in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+      local x, y = p.x + d[1], p.y + d[2]
+      local k = LG.bal_key(x, y)
+      if not set[k] then
+        local e = LG.bal_at(surface, x, y)
+        if e then
+          set[k] = true
+          list[#list + 1] = e.position
+          x1, y1, x2, y2 = math.min(x1, x), math.min(y1, y), math.max(x2, x), math.max(y2, y)
+        end
+      end
+    end
+  end
+  return { set = set, center = { (x1 + x2) / 2, (y1 + y2) / 2 }, box = { x1, y1, x2, y2 }, surface = surface }
+end
+
+-- Belt pieces around a balancer group that feed it (up) or that it feeds (not up).
+function LG.bal_ends(g, up)
+  local out = {}
+  local b = g.box
+  local ok, near = pcall(function()
+    return g.surface.find_entities_filtered { area = { { b[1] - 2.5, b[2] - 2.5 }, { b[3] + 2.5, b[4] + 2.5 } }, type = LG.BW.TYPES }
+  end)
+  for _, e in ipairs(ok and near or {}) do
+    if e.valid and not LG.bw_hidden(e) then
+      for _, t in ipairs(LG.bal_tiles(e, up)) do
+        if g.set[LG.bal_key(t[1], t[2])] then out[#out + 1] = e break end
+      end
+    end
+  end
+  return out
+end
+
+-- Across balancers from belt piece b: the pieces feeding the balancer it takes from (up), or
+-- also the pieces fed by the balancer it hands to. Returns the pieces and the groups' centres.
+function LG.bal_links(b, up_only)
+  local list, centers, seen = {}, {}, {}
+  -- only where a side is open: a belt fed (or feeding) a balancer has no belt there
+  -- (a mod's hidden belts hooked on don't count: Better Belt Balancer links its own)
+  local function real(n)
+    if LG.bw_hidden(n) then return false end
+    local q = n.position
+    return not LG.bal_at(n.surface, q.x, q.y)   -- a belt sitting inside a balancer is its internals
+  end
+  local nin, nout = 0, 0
+  pcall(function() for _, n in ipairs(b.belt_neighbours.inputs or {}) do if real(n) then nin = nin + 1 end end end)
+  pcall(function() for _, n in ipairs(b.belt_neighbours.outputs or {}) do if real(n) then nout = nout + 1 end end end)
+  local wide = b.type == "splitter" or b.type == "lane-splitter"
+  local check_up, check_down = nin < (wide and 2 or 1), (not up_only) and nout < (wide and 2 or 1)
+  if b.type == "underground-belt" then
+    if b.belt_to_ground_type == "output" then check_up = false else check_down = false end
+  end
+  if not (check_up or check_down) then return list, centers end
+  local function via(tiles, up)
+    for _, t in ipairs(tiles) do
+      local part = LG.bal_at(b.surface, t[1], t[2])
+      if part and part.unit_number and not seen[part.unit_number] then
+        local g = LG.bal_group(part)
+        seen[part.unit_number] = true
+        centers[#centers + 1] = g.center
+        for _, e in ipairs(LG.bal_ends(g, up)) do if e ~= b then list[#list + 1] = e end end
+      end
+    end
+  end
+  if check_up then pcall(function() via(LG.bal_tiles(b, false), true) end) end
+  if check_down then pcall(function() via(LG.bal_tiles(b, true), false) end) end
+  return list, centers
+end
+
+-- Belt pieces a mod hides (e.g. a balancer's own internal belts): never walked or drawn.
+function LG.bw_hidden(e)
+  local h = false
+  pcall(function() h = e.prototype.hidden == true end)
+  if not h and e.type == "linked-belt" then
+    -- a linked belt inside a balancer is the balancer's own plumbing
+    pcall(function() local q = e.position; h = LG.bal_at(e.surface, q.x, q.y) ~= nil end)
+  end
+  return h
+end
+
+function LG.bw_next(b, up_only)
+  local list = {}
+  pcall(function() for _, n in ipairs(b.belt_neighbours.inputs or {}) do list[#list + 1] = n end end)
+  if not up_only then
+    pcall(function() for _, n in ipairs(b.belt_neighbours.outputs or {}) do list[#list + 1] = n end end)
+  end
+  for _, n in ipairs(LG.bw_pair(b)) do list[#list + 1] = n end
+  for _, n in ipairs((LG.bal_links(b, up_only))) do list[#list + 1] = n end
+  local keep = {}
+  for _, n in ipairs(list) do if n.valid and not LG.bw_hidden(n) then keep[#keep + 1] = n end end
+  return keep
+end
+
+-- Everything feeding belt b, walking backwards up the belt (every branch that feeds it, through
+-- undergrounds, splitters and balancers), up to the safety cap. both = also downstream.
+function LG.bw_line(b, both)
+  local seen, list = { [b.unit_number] = true }, { b }
+  local head = 1
+  while head <= #list and #list < LG.BW.CAP do
+    local cur = list[head]
+    head = head + 1
+    for _, n in ipairs(LG.bw_next(cur, not both)) do
+      if n.valid and n.unit_number and not seen[n.unit_number] and LG.BELT_TYPES[n.type] then
+        seen[n.unit_number] = true
+        list[#list + 1] = n
+      end
+    end
+  end
+  return list
+end
+
+-- Belts along the shortest way from a to b (following the belt), or nil.
+function LG.bw_path(a, b)
+  local par = { [a.unit_number] = 0 }
+  local list = { a }
+  local head = 1
+  while head <= #list and #list < LG.BW.CAP do
+    local cur = list[head]
+    head = head + 1
+    if cur.unit_number == b.unit_number then
+      local path, u = {}, cur
+      local byun = {}
+      for _, e in ipairs(list) do byun[e.unit_number] = e end
+      while u do
+        path[#path + 1] = u
+        local pu = par[u.unit_number]
+        u = pu ~= 0 and byun[pu] or nil
+      end
+      return path
+    end
+    for _, n in ipairs(LG.bw_next(cur)) do
+      if n.valid and n.unit_number and par[n.unit_number] == nil and LG.BELT_TYPES[n.type] then
+        par[n.unit_number] = cur.unit_number
+        list[#list + 1] = n
+      end
+    end
+  end
+end
+
+-- Mark record for belt b: position, direction and upstream neighbours, kept so the marks
+-- draw without looking the belts up again.
+function LG.bw_store(m, b)
+  local p = b.position
+  local up = {}
+  for _, nb in ipairs(LG.bw_next(b, true)) do
+    if nb.valid and nb.unit_number then up[#up + 1] = nb.unit_number end
+  end
+  m[b.unit_number] = { x = p.x, y = p.y, d = b.direction, up = up }
+end
+
+function LG.bw_set(surface, belts, on)
+  storage.lg_marks = storage.lg_marks or {}
+  local m = storage.lg_marks[surface.name]
+  if not m then m = {}; storage.lg_marks[surface.name] = m end
+  local n = 0
+  for _, b in ipairs(belts) do
+    local u = b.unit_number
+    if u and b.valid then
+      if on then
+        if not m[u] then n = n + 1 end
+        LG.bw_store(m, b)
+      elseif m[u] then
+        m[u] = nil
+        n = n + 1
+      end
+    end
+  end
+  LG.bw_changed(surface)
+  return n
+end
+
+-- After marks change: lines redrawn, every provider traced again, overlays rebuilt.
+function LG.bw_changed(surface)
+  storage.lg_mark_lines = storage.lg_mark_lines or {}
+  storage.lg_mark_lines[surface.name] = nil
+  -- traces go stale but stay in use until their replacements are in, so the boxes don't
+  -- regroup (and the selection doesn't jump) while the new ones are worked out
+  for _, r in pairs(storage.lg_trace or {}) do r.t = -LG.CL.TRACE_TTL end
+  storage.lg_tq_set = {}
+  local d = LG.data()
+  d.cl = {}
+  for index in pairs(storage.tr_players or {}) do
+    local st = get_state(index)
+    if st and st.tr_map and st.tr_map.data then st.tr_map.data.t = -LG.TR.EVERY end
+  end
+end
+
+function LG.bw_count()
+  local n = 0
+  for _, m in pairs(storage.lg_marks or {}) do for _ in pairs(m) do n = n + 1 end end
+  return n
+end
+
+function LG.bw_clear_all()
+  storage.lg_marks = {}
+  storage.lg_mark_lines = {}
+  for _, s in pairs(game.surfaces) do LG.bw_changed(s) end
+end
+
+-- Merged lines of a surface's marked belts (cached; belts that are gone lose their mark).
+function LG.bw_lines(surface)
+  local marks = storage.lg_marks and storage.lg_marks[surface.name]
+  if not (marks and next(marks)) then return {} end
+  storage.lg_mark_lines = storage.lg_mark_lines or {}
+  local c = storage.lg_mark_lines[surface.name]
+  if c and game.tick - c.t < LG.BW.LINES_TTL then return c.lines end
+  local edges = {}
+  local DIR = { [0] = { 0, -1 }, [4] = { 1, 0 }, [8] = { 0, 1 }, [12] = { -1, 0 } }
+  for u, rec in pairs(marks) do
+    if type(rec) == "table" then
+      local linked = false
+      for _, nu in ipairs(rec.up or {}) do
+        local q = marks[nu]
+        if type(q) == "table" then
+          edges[#edges + 1] = { q.x, q.y, rec.x, rec.y }
+          linked = true
+        end
+      end
+      if not linked then
+        -- start of a marked stretch: half a tile behind its centre
+        local v = DIR[rec.d] or { 0, 0 }
+        edges[#edges + 1] = { rec.x - v[1] * 0.5, rec.y - v[2] * 0.5, rec.x, rec.y }
+      end
+    else
+      marks[u] = nil   -- (older format)
+    end
+  end
+  local lines = LG.merge_lines(edges)
+  storage.lg_mark_lines[surface.name] = { t = game.tick, lines = lines }
+  return lines
+end
+
+-- Put the tool in the player's hand.
+function LG.bw_give(player)
+  local cs = player.cursor_stack
+  if not cs then return end
+  if cs.valid_for_read and cs.name == LG.BW.TOOL then return end
+  if not player.clear_cursor() then return end
+  pcall(function() cs.set_stack { name = LG.BW.TOOL, count = 1 } end)
+end
+
+function LG.bw_say(player, pos, msg)
+  pcall(function() player.create_local_flying_text { text = msg, position = pos } end)
+end
+
+-- One belt from a selection: the only one, else the one nearest the middle of a small box.
+function LG.bw_pick(e)
+  local list = e.entities or {}
+  if #list == 1 then return list[1] end
+  local a = e.area
+  local w, h = a.right_bottom.x - a.left_top.x, a.right_bottom.y - a.left_top.y
+  if #list == 0 or w > 2.5 or h > 2.5 then return nil end
+  local cx, cy = (a.left_top.x + a.right_bottom.x) / 2, (a.left_top.y + a.right_bottom.y) / 2
+  local best, bd
+  for _, b in ipairs(list) do
+    local p = b.position
+    local dd = (p.x - cx) ^ 2 + (p.y - cy) ^ 2
+    if not bd or dd < bd then best, bd = b, dd end
+  end
+  return best
+end
+
+-- mode: "line" (click), "point" (Shift-click twice), "unmark" (right-click)
+function LG.bw_select(e, mode)
+  if e.item ~= LG.BW.TOOL then return end
+  local player = game.get_player(e.player_index)
+  if not player then return end
+  local st = get_state(player.index)
+  local a = e.area
+  local at = { (a.left_top.x + a.right_bottom.x) / 2, (a.left_top.y + a.right_bottom.y) / 2 }
+  local b = LG.bw_pick(e)
+  if not (b and b.valid and b.unit_number) then
+    LG.bw_say(player, at, { "production-plus.bw-click-a-belt" })
+    return
+  end
+  local surface = b.surface
+  if mode == "line" then
+    st.bw_p1 = nil
+    local n = LG.bw_set(surface, LG.bw_line(b), true)
+    LG.bw_say(player, at, { "production-plus.bw-marked", n })
+  elseif mode == "unmark" then
+    st.bw_p1 = nil
+    local n = LG.bw_set(surface, LG.bw_line(b), false)
+    LG.bw_say(player, at, { "production-plus.bw-unmarked", n })
+  else
+    local p1 = st.bw_p1
+    local first
+    if p1 and p1.s == surface.name then
+      pcall(function()
+        for _, c in ipairs(surface.find_entities_filtered { position = { p1.x, p1.y }, type = LG.BW.TYPES }) do
+          if c.unit_number == p1.u then first = c end
+        end
+      end)
+    end
+    if not (first and first.valid) or first.unit_number == b.unit_number then
+      local bp = b.position
+      st.bw_p1 = { u = b.unit_number, s = surface.name, x = bp.x, y = bp.y }
+      LG.bw_say(player, at, { "production-plus.bw-start" })
+      return
+    end
+    st.bw_p1 = nil
+    local path = LG.bw_path(first, b)
+    if not path then
+      LG.bw_say(player, at, { "production-plus.bw-no-path" })
+      return
+    end
+    local n = LG.bw_set(surface, path, true)
+    LG.bw_say(player, at, { "production-plus.bw-marked", n })
+  end
+end
+
 -- Trace one provider chest back to the machines feeding it.
 function LG.trace(chest, limit)
   local surface = chest.surface
   local machines, belts, nbelts = {}, {}, 0
-  local function add_machine(m) if LG.is_machine(m) and m.unit_number then machines[m.unit_number] = m end end
-  local queue = {}
-  local function add_belt(b)
-    if b and b.valid and b.unit_number and not belts[b.unit_number] and nbelts < limit then
-      belts[b.unit_number] = b
-      nbelts = nbelts + 1
-      queue[#queue + 1] = b
-    end
-  end
-  local function source(e)
-    if not (e and e.valid) then return end
-    if LG.is_machine(e) then add_machine(e) elseif LG.BELT_TYPES[e.type] then add_belt(e) end
-  end
-  local bb = chest.bounding_box
-  local ok, near = pcall(function()
-    return surface.find_entities_filtered { area = { { bb.left_top.x - 3, bb.left_top.y - 3 }, { bb.right_bottom.x + 3, bb.right_bottom.y + 3 } },
-      type = { "inserter", "loader", "loader-1x1" }, force = chest.force }
-  end)
-  for _, e in ipairs(ok and near or {}) do
+  -- item filter for anything past a chest: what's on the belts next to the provider and what
+  -- the provider holds; both known -> only items in both (a filter splitter may take some off
+  -- the belt), one known -> that one, none -> don't go past chests at all
+  local bitems, nread, flt, fsrc, dstop = {}, 0, nil, nil, false
+  local function items_on(b)
+    local set, any = {}, false
     pcall(function()
-      if e.type == "inserter" then
-        if e.drop_target == chest then source(e.pickup_target) end
-      elseif e.loader_container == chest and e.loader_type == "input" then
-        add_belt(e)
+      for i = 1, b.get_max_transport_line_index() do
+        for _, it in ipairs(b.get_transport_line(i).get_contents()) do set[it.name] = true; any = true end
       end
     end)
+    return any and set or nil
   end
-  -- walk the belts upstream
+  local function filter()
+    if fsrc then return flt end
+    local pi, pany = {}, false
+    pcall(function()
+      for _, it in ipairs(chest.get_inventory(defines.inventory.chest).get_contents()) do pi[it.name] = true; pany = true end
+    end)
+    local bany = next(bitems) ~= nil
+    if bany and pany then
+      local both = {}
+      for k in pairs(bitems) do if pi[k] then both[k] = true end end
+      if next(both) then flt, fsrc = both, "both" else flt, fsrc = pi, "chest" end
+    elseif bany then flt, fsrc = bitems, "belt"
+    elseif pany then flt, fsrc = pi, "chest"
+    else flt, fsrc = nil, "none" end
+    return flt
+  end
+  local function hits(set)
+    local f = filter()
+    if not f then return false end
+    for k in pairs(set) do if f[k] then return true end end
+    return false
+  end
+  local function add_machine(m, d)
+    if not (LG.is_machine(m) and m.unit_number) then return end
+    if d > 0 then
+      -- past a chest: only machines making a filtered item
+      local o = LG.machine_out(m)
+      if not o then return end
+      local set = {}
+      for _, it in ipairs(o.list) do set[it.name] = true end
+      if not hits(set) then return end
+    end
+    machines[m.unit_number] = m
+  end
+  local queue = {}
+  local bdepth = {}
+  -- belts marked with the Belt walk tool don't count toward the limit (safety cap still applies)
+  local marks = storage.lg_marks and storage.lg_marks[surface.name] or {}
+  local total, edges, stop = 0, {}, nil
+  local function add_belt(b, from, d)
+    if b and b.valid and b.unit_number and not belts[b.unit_number] and not LG.bw_hidden(b) then
+      if d > 0 then
+        -- past a chest: skip belts carrying none of the filtered items (empty ones go on)
+        local its = items_on(b)
+        if its and not hits(its) then return end
+      elseif nread < LG.ITEM_READS then
+        nread = nread + 1
+        local its = items_on(b)
+        if its then for k in pairs(its) do bitems[k] = true end end
+      end
+      local free = marks[b.unit_number]
+      if total >= LG.BW.CAP or (not free and nbelts >= limit) then
+        if not stop then local p = b.position; stop = { p.x, p.y } end
+        return
+      end
+      belts[b.unit_number] = b
+      bdepth[b.unit_number] = d
+      total = total + 1
+      if not free then nbelts = nbelts + 1 end
+      queue[#queue + 1] = b
+      if from and #edges < LG.BW.EDGES then
+        local p, q = b.position, from.position
+        edges[#edges + 1] = { p.x, p.y, q.x, q.y }
+      end
+    end
+  end
+  -- chests in between (provider -> chest -> machines): the trace goes on through them, at most
+  -- LG.CHEST_DEPTH deep, and past them only for the filtered items
+  local chests, nchests = { [chest.unit_number or 0] = true }, 0
+  local via = {}   -- chests and balancers the trace went through (a port dot on the map)
+  local bal_seen = {}
+  local feeders
+  local function source(e, to, d)
+    if not (e and e.valid) then return end
+    if LG.is_machine(e) then add_machine(e, d)
+    elseif LG.BELT_TYPES[e.type] then add_belt(e, to, d)
+    elseif LG.CHEST_TYPES[e.type] and e.unit_number and not chests[e.unit_number] and nchests < LG.CHESTS_MAX then
+      if d + 1 > LG.CHEST_DEPTH or not filter() then
+        dstop = true
+        if not stop then local p = e.position; stop = { p.x, p.y } end
+        return
+      end
+      chests[e.unit_number] = true
+      nchests = nchests + 1
+      local cp = e.position
+      via[#via + 1] = { cp.x, cp.y }
+      if to and #edges < LG.BW.EDGES then
+        local p, q = e.position, to.position
+        edges[#edges + 1] = { p.x, p.y, q.x, q.y }
+      end
+      feeders(e, d + 1)
+    end
+  end
+  -- what puts items into a container: inserters dropping into it, loaders loading it
+  feeders = function(target, d)
+    local tb = target.bounding_box
+    local ok, near = pcall(function()
+      return surface.find_entities_filtered { area = { { tb.left_top.x - 3, tb.left_top.y - 3 }, { tb.right_bottom.x + 3, tb.right_bottom.y + 3 } },
+        type = { "inserter", "loader", "loader-1x1" }, force = chest.force }
+    end)
+    for _, e in ipairs(ok and near or {}) do
+      pcall(function()
+        if e.type == "inserter" then
+          if e.drop_target == target then source(e.pickup_target, target, d) end
+        elseif e.loader_container == target and e.loader_type == "input" then
+          add_belt(e, target ~= chest and target or nil, d)
+        end
+      end)
+    end
+  end
+  feeders(chest, 0)
+  -- walk the belts upstream; inserters onto those belts (marked ones included) and loaders
+  -- emptying a chest go back through source(), so chests along the way carry the trace on,
+  -- and any belts found that way are walked in the next round
   local head = 1
   local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
-  while head <= #queue do
-    local b = queue[head]
-    head = head + 1
-    local p = b.position
-    x1, y1, x2, y2 = math.min(x1, p.x), math.min(y1, p.y), math.max(x2, p.x), math.max(y2, p.y)
-    pcall(function()
-      if (b.type == "loader" or b.type == "loader-1x1") and b.loader_type == "output" then add_machine(b.loader_container) end
-      for _, n in ipairs(b.belt_neighbours.inputs or {}) do add_belt(n) end
-      if b.type == "underground-belt" and b.belt_to_ground_type == "output" then add_belt(b.neighbours) end
-      if b.type == "linked-belt" and b.linked_belt_type == "output" then add_belt(b.linked_belt_neighbour) end
-    end)
-  end
-  -- inserters putting onto any of those belts
-  if nbelts > 0 then
+  local seen_ins = {}
+  for _ = 1, 20 do
+    while head <= #queue do
+      local b = queue[head]
+      head = head + 1
+      local d = bdepth[b.unit_number] or 0
+      local p = b.position
+      x1, y1, x2, y2 = math.min(x1, p.x), math.min(y1, p.y), math.max(x2, p.x), math.max(y2, p.y)
+      -- each link looked up on its own, so one that fails can't hide the others
+      if b.type == "loader" or b.type == "loader-1x1" then
+        pcall(function() if b.loader_type == "output" then source(b.loader_container, b, d) end end)
+      end
+      pcall(function() for _, n in ipairs(b.belt_neighbours.inputs or {}) do add_belt(n, b, d) end end)
+      for _, n in ipairs(LG.bw_pair(b)) do add_belt(n, b, d) end
+      -- across a scripted balancer: from its centre to this belt, and on from every belt feeding it
+      local bl, bc = LG.bal_links(b, true)
+      if #bc > 0 then
+        local c = bc[1]
+        local ck = string.format("%.1f,%.1f", c[1], c[2])
+        if not bal_seen[ck] then
+          bal_seen[ck] = true
+          via[#via + 1] = { c[1], c[2] }
+          if #edges < LG.BW.EDGES then edges[#edges + 1] = { c[1], c[2], p.x, p.y } end
+          local hub = { position = { x = c[1], y = c[2] } }
+          for _, n in ipairs(bl) do add_belt(n, hub, d) end
+        elseif #edges < LG.BW.EDGES then
+          edges[#edges + 1] = { c[1], c[2], p.x, p.y }
+        end
+      end
+    end
+    if total == 0 then break end
     local ok2, ins = pcall(function()
       return surface.find_entities_filtered { area = { { x1 - 3, y1 - 3 }, { x2 + 3, y2 + 3 } }, type = "inserter", force = chest.force }
     end)
     for _, e in ipairs(ok2 and ins or {}) do
       pcall(function()
+        if e.unit_number and seen_ins[e.unit_number] then return end
         local dt = e.drop_target
-        if dt and dt.valid and dt.unit_number and belts[dt.unit_number] then add_machine(e.pickup_target) end
+        if dt and dt.valid and dt.unit_number and belts[dt.unit_number] then
+          if e.unit_number then seen_ins[e.unit_number] = true end
+          source(e.pickup_target, dt, bdepth[dt.unit_number] or 0)
+        end
       end)
     end
+    if head > #queue then break end
+  end
+  -- what the filter was (only set when the trace went past a chest)
+  local fl = nil
+  if fsrc and flt then
+    fl = {}
+    for k in pairs(flt) do fl[#fl + 1] = k end
+    table.sort(fl)
   end
   -- summarise
   local recipes, prod, n, ms = {}, {}, 0, {}
@@ -7627,13 +8707,16 @@ function LG.trace(chest, limit)
       ms[#ms + 1] = { u = u, n = m.name, out = out, run = run }
     end
   end
-  if n == 0 then return { none = true, belts = nbelts } end
+  local lines = LG.merge_lines(edges)
+  local surf, cpos = surface.name, { chest.position.x, chest.position.y }
+  if n == 0 then return { none = true, belts = nbelts, lines = lines, stop = stop, flt = fl, fsrc = fsrc, dstop = dstop, via = via, surf = surf, pos = cpos } end
   local rl = {}
   for r in pairs(recipes) do rl[#rl + 1] = r end
   table.sort(rl)
   local main, mv = nil, -1
   for nm, v in pairs(prod) do if v > mv then main, mv = nm, v end end
-  return { sig = table.concat(rl, ","), main = main, machines = n, cap = prod, belts = nbelts, ms = ms }
+  return { sig = table.concat(rl, ","), main = main, machines = n, cap = prod, belts = nbelts, ms = ms, lines = lines, stop = stop,
+    flt = fl, fsrc = fsrc, dstop = dstop, via = via, surf = surf, pos = cpos }
 end
 
 -- Run queued traces a few at a time (while the overlay or the Logistics tab is open).
@@ -7651,7 +8734,14 @@ function LG.trace_step(limit)
       storage.lg_trace[job.un] = r
     end
   end
-  if #q == 0 then storage.lg_tq_done = game.tick end
+  if #q == 0 then
+    storage.lg_tq_done = game.tick
+    -- traffic overlays show the new traces right away
+    for index in pairs(storage.tr_players or {}) do
+      local st = get_state(index)
+      if st and st.tr_map and st.tr_map.data then st.tr_map.data.t = -LG.TR.EVERY end
+    end
+  end
 end
 
 -- Trace result for a provider chest; queues a trace when missing or stale.
@@ -7659,7 +8749,8 @@ function LG.trace_of(e, limit)
   storage.lg_trace = storage.lg_trace or {}
   local un = e.unit_number
   local r = storage.lg_trace[un]
-  if r and game.tick - r.t < LG.CL.TRACE_TTL and r.lim == limit then return r end
+  -- (a trace from before 0.3.4 has no belt lines to draw: redo it)
+  if r and r.lines and game.tick - r.t < LG.CL.TRACE_TTL and r.lim == limit then return r end
   storage.lg_tq = storage.lg_tq or {}
   storage.lg_tq_set = storage.lg_tq_set or {}
   local qs = storage.lg_tq_set[un]
@@ -7671,6 +8762,65 @@ function LG.trace_of(e, limit)
 end
 
 -- Spatial groups of points sharing a signature.
+-- Half size of a chest in tiles (x, y); 0.5 when unknown.
+function LG.half(o)
+  local w, h = 1, 1
+  pcall(function() w, h = o.tile_width or 1, o.tile_height or 1 end)
+  return w / 2, h / 2
+end
+
+-- Groups for the map: chests whatever they hold join when the gap between their edges is
+-- at most `near` tiles; chests with the same signature also join up to L tiles apart.
+-- Members come out left to right, then top to bottom.
+function LG.near_groups(pts, L, near)
+  local parent = {}
+  local function find(i)
+    while parent[i] ~= i do parent[i] = parent[parent[i]]; i = parent[i] end
+    return i
+  end
+  local cells = {}
+  for i, p in ipairs(pts) do
+    parent[i] = i
+    local k = math.floor(p.x / L) .. "," .. math.floor(p.y / L)
+    cells[k] = cells[k] or {}
+    table.insert(cells[k], i)
+  end
+  for i, p in ipairs(pts) do
+    local cx, cy = math.floor(p.x / L), math.floor(p.y / L)
+    for dx = -1, 1 do for dy = -1, 1 do
+      for _, j in ipairs(cells[(cx + dx) .. "," .. (cy + dy)] or {}) do
+        if j > i then
+          local q = pts[j]
+          local gx = math.abs(p.x - q.x) - (p.hw or 0.5) - (q.hw or 0.5)
+          local gy = math.abs(p.y - q.y) - (p.hh or 0.5) - (q.hh or 0.5)
+          local join = (gx <= near + 0.01 and gy <= near + 0.01)
+            or (p.sig == q.sig and (p.x - q.x) ^ 2 + (p.y - q.y) ^ 2 <= L * L)
+          if join then
+            local a, b = find(i), find(j)
+            if a ~= b then parent[b] = a end
+          end
+        end
+      end
+    end end
+  end
+  local by, groups = {}, {}
+  for i, p in ipairs(pts) do
+    local r = find(i)
+    local g = by[r]
+    if not g then g = { sig = p.sig, members = {} }; by[r] = g; groups[#groups + 1] = g end
+    if g.sig ~= p.sig then g.mixed = true end
+    g.members[#g.members + 1] = p
+  end
+  for _, g in ipairs(groups) do
+    table.sort(g.members, function(a, b)
+      if math.abs(a.x - b.x) > 0.01 then return a.x < b.x end
+      if a.y ~= b.y then return a.y < b.y end
+      return a.un < b.un
+    end)
+  end
+  return groups
+end
+
 function LG.link_groups(pts, L)
   local by = {}
   for i, p in ipairs(pts) do
@@ -7751,7 +8901,8 @@ function LG.chest_groups(player, net, key)
               if nm and want[nm] then inc[nm] = (inc[nm] or 0) + (tonumber(cnt) or 0) end
             end
             local p = o.position
-            req[#req + 1] = { un = o.unit_number, x = p.x, y = p.y, sig = table.concat(parts, ","), want = want, have = have, inc = inc }
+            local hw, hh = LG.half(o)
+            req[#req + 1] = { un = o.unit_number, x = p.x, y = p.y, hw = hw, hh = hh, sig = table.concat(parts, ","), want = want, have = have, inc = inc }
           end
         end
       end
@@ -7778,15 +8929,16 @@ function LG.chest_groups(player, net, key)
             main = best
             sig = "i:" .. (best or "?")
           end
-          prov[#prov + 1] = { un = o.unit_number, x = p.x, y = p.y, sig = sig, main = main, machines = machines, cap = cap,
-            traced = tr ~= nil, ms = tr and tr.ms }
+          local hw, hh = LG.half(o)
+          prov[#prov + 1] = { un = o.unit_number, x = p.x, y = p.y, hw = hw, hh = hh, sig = sig, main = main, machines = machines, cap = cap,
+            traced = tr ~= nil, ms = tr and tr.ms, flt = tr and tr.flt, fsrc = tr and tr.fsrc, dstop = tr and tr.dstop }
         end
       end
     end
   end)
   local groups = {}
-  for _, g in ipairs(LG.link_groups(req, LG.CL.LINK)) do g.kind = "req"; groups[#groups + 1] = g end
-  for _, g in ipairs(LG.link_groups(prov, LG.CL.LINK)) do g.kind = "prov"; groups[#groups + 1] = g end
+  for _, g in ipairs(LG.near_groups(req, LG.CL.LINK, LG.CL.NEAR)) do g.kind = "req"; groups[#groups + 1] = g end
+  for _, g in ipairs(LG.near_groups(prov, LG.CL.LINK, LG.CL.NEAR)) do g.kind = "prov"; groups[#groups + 1] = g end
   c = { t = game.tick, groups = groups }
   d.cl[key] = c
   return c
@@ -7799,8 +8951,12 @@ function LG.clusters(player, net, key, trips, minutes)
   local areas, area_of = {}, {}
   local function finish(a)
     local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
-    for _, m in ipairs(a.members) do x1, y1, x2, y2 = math.min(x1, m.x), math.min(y1, m.y), math.max(x2, m.x), math.max(y2, m.y) end
-    a.x1, a.y1, a.x2, a.y2 = x1 - 2, y1 - 2, x2 + 2, y2 + 2
+    for _, m in ipairs(a.members) do
+      local hw, hh = m.hw or 0.5, m.hh or 0.5
+      x1, y1, x2, y2 = math.min(x1, m.x - hw), math.min(y1, m.y - hh), math.max(x2, m.x + hw), math.max(y2, m.y + hh)
+    end
+    local P = LG.CL.PAD
+    a.x1, a.y1, a.x2, a.y2 = x1 - P, y1 - P, x2 + P, y2 + P
     a.anchor = a.members[1].un
     for _, m in ipairs(a.members) do if m.un < a.anchor then a.anchor = m.un end end
     a.key = key .. "#" .. a.kind .. tostring(a.anchor)
@@ -7822,8 +8978,15 @@ function LG.clusters(player, net, key, trips, minutes)
       a.want, a.have, a.inc = want, have, inc
     else
       local cap, mach = {}, 0
+      -- the item most of its chests hold names the area
+      local cnt, best = {}, 0
       for _, m in ipairs(g.members) do
-        a.main = a.main or m.main
+        if m.main then
+          cnt[m.main] = (cnt[m.main] or 0) + 1
+          if cnt[m.main] > best then best, a.main = cnt[m.main], m.main end
+        end
+      end
+      for _, m in ipairs(g.members) do
         if m.cap then mach = math.max(mach, m.machines or 0); for nm, v in pairs(m.cap) do cap[nm] = math.max(cap[nm] or 0, v) end end
       end
       a.machines, a.cap = mach > 0 and mach or nil, mach > 0 and cap or nil
@@ -7872,11 +9035,34 @@ function LG.clusters(player, net, key, trips, minutes)
       a.fill = w > 0 and h / w or 1
       a.miss = miss
       a.state = a.fill >= 0.9 and 0 or (short and 2 or 1)
+      -- each chest on its own: the meter's segments and the chest picker
+      for _, mb in ipairs(a.members) do LG.cl_chest_state(mb, net, a) end
     end
     a.name, a.long = LG.cl_short(a), LG.cl_name(a)
     a.min = minutes
   end
   return areas, area_of
+end
+
+-- One requester chest's fill (0..1) and state (0 fine, 1 bots short, 2 not in the network).
+function LG.cl_chest_state(mb, net, a)
+  local w, h, short = 0, 0, false
+  a.avail = a.avail or {}
+  for nm, v in pairs(mb.want or {}) do
+    local hv = math.min(mb.have[nm] or 0, v)
+    w, h = w + v, h + hv
+    local m = math.max(0, v - hv - ((mb.inc or {})[nm] or 0))
+    if m > 0 then
+      if a.avail[nm] == nil then
+        local avail = 0
+        pcall(function() avail = net.get_item_count(nm) end)
+        a.avail[nm] = math.max(0, avail)
+      end
+      if a.avail[nm] < m then short = true end
+    end
+  end
+  mb.fill = w > 0 and h / w or 1
+  mb.state = mb.fill >= 0.9 and 0 or (short and 2 or 1)
 end
 
 -- Short name for the map and the Routes panel (the full list is in the Cluster details).
@@ -8062,7 +9248,7 @@ function LG.build(parent, player, st)
   hdr.style.left_padding = 12
   for _, c in ipairs(LG.COLS) do
     local l = hdr.add { type = "label", style = "caption_label", caption = c.k ~= "map" and { "production-plus.lg-col-" .. c.k } or "",
-      tooltip = c.k == "checks" and { "production-plus.lg-checks-tooltip" } or nil }
+      tooltip = c.k == "checks" and { "production-plus.lg-checks-tooltip" } or (c.k ~= "map" and { "production-plus.lg-col-" .. c.k .. "-tooltip" } or nil) }
     l.style.width = c.w
   end
   local sp = f.add { type = "scroll-pane", vertical_scroll_policy = "auto", horizontal_scroll_policy = "never" }
@@ -8087,7 +9273,8 @@ function LG.build(parent, player, st)
           tf.style.width = c.w - 40
           tf.focus()
         else
-          row.name = cell.add { type = "label", caption = LG.name(player, surface, net, key), tags = tags }
+          row.name = cell.add { type = "label", caption = LG.name(player, surface, net, key), tags = tags,
+            tooltip = { "production-plus.lg-col-name-tooltip" } }
           row.name.style.maximal_width = c.w - 40
           if on then row.name.style.font_color = CLR.SELECTED_TEXT end
         end
@@ -8106,7 +9293,7 @@ function LG.build(parent, player, st)
         cell.add { type = "sprite-button", style = "tool_button", sprite = "utility/map", tags = { pp = "lg_map", key = key },
           tooltip = { "production-plus.lg-map-tooltip" } }
       else
-        row[c.k] = cell.add { type = "label", caption = "", tags = tags }
+        row[c.k] = cell.add { type = "label", caption = "", tags = tags, tooltip = { "production-plus.lg-col-" .. c.k .. "-tooltip" } }
         if on then row[c.k].style.font_color = CLR.SELECTED_TEXT end
       end
     end
@@ -8265,6 +9452,30 @@ function LG.rec_el(spec)
   return el
 end
 
+-- Recorder for GUIs merged with LG.merge where code sets properties after adding
+-- (b.enabled = ..., t.style.column_alignments[1] = ...): those land in the spec / style.
+function LG.rec2(spec)
+  local el = { spec = spec, kids = {} }
+  el.style = setmetatable({}, { __index = function(t, k)
+    if k == "column_alignments" then local ca = {}; rawset(t, k, ca); return ca end
+  end })
+  el.add = function(s)
+    local c = LG.rec2(s)
+    el.kids[#el.kids + 1] = c
+    return c
+  end
+  return setmetatable(el, { __newindex = function(_, k, v) spec[k] = v end, __index = function(_, k) return spec[k] end })
+end
+
+-- Apply one recorded style field (column alignments are set one by one).
+function LG.set_style(el, name, v)
+  if name == "column_alignments" then
+    for i, a in pairs(v) do el.style.column_alignments[i] = a end
+  else
+    el.style[name] = v
+  end
+end
+
 function LG.shape(node)
   local p = {}
   for _, k in ipairs(node.kids) do
@@ -8302,7 +9513,7 @@ end
 -- still match (type, style, direction, which style fields are set) are updated in place;
 -- one that doesn't is replaced at its own index, and extra ones are removed. Scroll panes
 -- survive, so their scroll position does too, even when rows come and go or change colour.
-LG.UPD = { "caption", "tooltip", "tags", "value", "sprite", "enabled", "visible", "toggled" }
+LG.UPD = { "caption", "tooltip", "tags", "value", "sprite", "enabled", "visible", "toggled", "selected_index" }
 function LG.style_sig(k)
   local sk = {}
   for name in pairs(k.style) do sk[#sk + 1] = name end
@@ -8327,10 +9538,19 @@ function LG.merge(real, node, sigs, path)
     local el = have[i]
     if LG.matches(el, k, sigs, p) then
       local s = k.spec
+      -- a drop-down's lines: set only when they changed (setting them resets the pick)
+      if s.items ~= nil then
+        local isig = table.concat(LG.sig(s.items))
+        if sigs[p .. "#items"] ~= isig then
+          sigs[p .. "#items"] = isig
+          el.items = s.items
+          if s.selected_index then el.selected_index = s.selected_index end
+        end
+      end
       for _, f in ipairs(LG.UPD) do
         if s[f] ~= nil and el[f] ~= s[f] then el[f] = s[f] end
       end
-      for name, v in pairs(k.style) do el.style[name] = v end
+      for name, v in pairs(k.style) do LG.set_style(el, name, v) end
       LG.merge(el, k, sigs, p)
     else
       if el and el.valid then el.destroy() end
@@ -8338,14 +9558,16 @@ function LG.merge(real, node, sigs, path)
       for f, v in pairs(k.spec) do spec[f] = v end
       spec.index = i
       el = real.add(spec)
-      for name, v in pairs(k.style) do el.style[name] = v end
+      for name, v in pairs(k.style) do LG.set_style(el, name, v) end
       sigs[p] = LG.style_sig(k)
+      if k.spec.items ~= nil then sigs[p .. "#items"] = table.concat(LG.sig(k.spec.items)) end
       -- fresh subtree: record every descendant's signature
       local function fresh(e, kk, pp)
         for j, c in ipairs(kk.kids) do
           local ce = e.add(c.spec)
-          for name, v in pairs(c.style) do ce.style[name] = v end
+          for name, v in pairs(c.style) do LG.set_style(ce, name, v) end
           sigs[pp .. "/" .. j] = LG.style_sig(c)
+          if c.spec.items ~= nil then sigs[pp .. "/" .. j .. "#items"] = table.concat(LG.sig(c.spec.items)) end
           fresh(ce, c, pp .. "/" .. j)
         end
       end
@@ -8423,19 +9645,106 @@ function LG.derived_cl(player, net, key, c)
 end
 
 
+-- Sub-tab list columns at a narrower window: compacted, not scaled. The name column (the
+-- first) gives up room first, down to half; only then do the other columns tighten, down to
+-- 75%. At the standard width nothing changes. Head and rows get the same widths.
+function LG.fit_cols(widths)
+  local avail = LG.SUB.LW - 24
+  local sum = 0
+  for _, w in ipairs(widths) do sum = sum + w end
+  local over = sum - avail
+  if over <= 0 then return widths end
+  local out = {}
+  for i, w in ipairs(widths) do out[i] = w end
+  local give = math.min(over, math.floor(out[1] * 0.5))
+  out[1] = out[1] - give
+  over = over - give
+  if over > 0 then
+    local rest = 0
+    for i = 2, #out do rest = rest + out[i] end
+    if rest > 0 then
+      for i = 2, #out do
+        local cut = math.min(math.floor(out[i] * 0.25), math.ceil(over * out[i] / rest))
+        out[i] = out[i] - cut
+      end
+    end
+  end
+  return out
+end
+
+-- Research bonuses for worker robots (speed, cargo, battery) as Bots tiles, with what they
+-- work out to for each logistic robot type in the network in the tooltip.
+function LG.research_tiles(player, net)
+  local f = player.force
+  local sp, cargo, bat = 0, 0, 0
+  pcall(function() sp = f.worker_robots_speed_modifier or 0 end)
+  pcall(function() cargo = f.worker_robots_storage_bonus or 0 end)
+  pcall(function() bat = f.worker_robots_battery_modifier or 0 end)
+  -- robot types in this network (counted from up to 2000 robots)
+  local kinds, order = {}, {}
+  pcall(function()
+    for i, r in ipairs(net.logistic_robots or {}) do
+      if i > 2000 then break end
+      if r.valid then
+        if not kinds[r.name] then kinds[r.name] = 0; order[#order + 1] = r.name end
+        kinds[r.name] = kinds[r.name] + 1
+      end
+    end
+  end)
+  table.sort(order, function(a, b) return kinds[a] > kinds[b] end)
+  local function per(fn)
+    local out = { "" }
+    for i, nm in ipairs(order) do
+      if i > 4 then break end
+      local proto = prototypes.entity[nm]
+      if proto then
+        -- prototype fields differ between game versions and mods: a value that can't be read
+        -- just leaves its line out
+        local ok, line = pcall(fn, proto)
+        if ok and line then out[#out + 1] = { "", "\n[entity=" .. nm .. "] ", proto.localised_name, ": ", line } end
+      end
+    end
+    return out
+  end
+  local speed_tip = { "", { "production-plus.lg-r-speed-tip" }, per(function(p)
+    local base = (p.speed or 0) * 60
+    return string.format("%.1f → %.1f tiles/s", base, base * (1 + sp))
+  end) }
+  local cargo_tip = { "", { "production-plus.lg-r-cargo-tip" }, per(function(p)
+    local base = p.max_payload_size or 1
+    return string.format("%d → %d items", base, base + cargo)
+  end) }
+  local bat_tip = { "", { "production-plus.lg-r-battery-tip" }, per(function(p)
+    local e = 0
+    if not pcall(function() e = p.max_energy or 0 end) or e <= 0 then
+      pcall(function() e = p.electric_energy_source_prototype.buffer_capacity or 0 end)
+    end
+    if e <= 0 then return nil end
+    return string.format("%.2f → %.2f MJ", e / 1e6, e * (1 + bat) / 1e6)
+  end) }
+  return {
+    { { "production-plus.lg-r-speed" }, string.format("+%d%%", math.floor(sp * 100 + 0.5)), nil, speed_tip },
+    { { "production-plus.lg-r-cargo" }, { "production-plus.lg-r-cargo-v", cargo }, nil, cargo_tip },
+    { { "production-plus.lg-r-battery" }, string.format("+%d%%", math.floor(bat * 100 + 0.5)), nil, bat_tip },
+  }
+end
+
 function LG.ui(body)
   local u = {}
   function u.tiles(list)
-    local t = body.add { type = "table", column_count = 4 }
+    -- any number of tiles share the width four standard tiles take
+    local n = #list
+    local tw = math.floor((4 * LG.SUB.TILE_W + 24 - 8 * (n - 1)) / n)
+    local t = body.add { type = "table", column_count = n }
     t.style.horizontal_spacing = 8
     t.style.bottom_margin = 8
     for _, x in ipairs(list) do
-      local f = t.add { type = "frame", style = "inside_shallow_frame", direction = "vertical" }
-      f.style.width = LG.SUB.TILE_W
+      local f = t.add { type = "frame", style = "inside_shallow_frame", direction = "vertical", tooltip = x[4] }
+      f.style.width = tw
       f.style.padding = { 4, 10, 6, 10 }
-      local l = f.add { type = "label", caption = x[1] }
+      local l = f.add { type = "label", caption = x[1], tooltip = x[4] }
       l.style.font_color = CLR.LABEL
-      local v = f.add { type = "label", caption = x[2] }
+      local v = f.add { type = "label", caption = x[2], tooltip = x[4] }
       v.style.font = "heading-2"
       if x[3] then v.style.font_color = x[3] end
     end
@@ -8446,6 +9755,7 @@ function LG.ui(body)
     local left = c.add { type = "frame", style = "inside_deep_frame", direction = "vertical" }
     left.style.width = LG.SUB.LW
     left.style.padding = 4
+    left.style.vertically_stretchable = true
     local right = c.add { type = "frame", style = "inside_shallow_frame", direction = "vertical" }
     right.style.width = LG.SUB.RW
     right.style.padding = { 6, 10, 8, 10 }
@@ -8456,9 +9766,12 @@ function LG.ui(body)
   function u.head(parent, cells)
     local f = parent.add { type = "flow", direction = "horizontal" }
     f.style.left_padding = 6
-    for _, c in ipairs(cells) do
+    local ws = {}
+    for i, c in ipairs(cells) do ws[i] = c[2] end
+    ws = LG.fit_cols(ws)
+    for i, c in ipairs(cells) do
       local l = f.add { type = "label", style = "caption_label", caption = c[1] }
-      l.style.width = c[2]
+      l.style.width = ws[i]
       l.style.font_color = CLR.LABEL
     end
   end
@@ -8469,6 +9782,17 @@ function LG.ui(body)
     f.style.left_padding = 6
     f.style.vertical_align = "center"
     local out = {}
+    -- the same compacting as the head (map buttons have no width of their own)
+    local ws, idx = {}, {}
+    for i, c in ipairs(cells) do
+      if not c.button then ws[#ws + 1] = c.bar and c[1] or c[2]; idx[i] = #ws end
+    end
+    ws = LG.fit_cols(ws)
+    for i, c in ipairs(cells) do
+      if idx[i] then
+        if c.bar then c[1] = ws[idx[i]] else c[2] = ws[idx[i]] end
+      end
+    end
     for _, c in ipairs(cells) do
       if c.button then
         out[#out + 1] = f.add { type = "sprite-button", style = "mini_button", sprite = "utility/map", tags = c.button,
@@ -8593,10 +9917,11 @@ function LG.sub_fill(body, player, st, view)
     local ipm = items / covered
     local avg = count > 0 and distsum / count or 0
     u.tiles({
-      { { "production-plus.lg-t-bots" }, LG.fmt(total) },
-      { { "production-plus.lg-t-busy" }, string.format("%d%% · %d%%", math.floor(busy / math.max(total, 1) * 100 + 0.5), math.floor(peak * 100 + 0.5)) },
-      { { "production-plus.lg-t-moved" }, { "production-plus.lg-per-min", LG.fmt(ipm) } },
-      { { "production-plus.lg-t-trip" }, { "production-plus.lg-trip", LG.fmt(avg), string.format("%.0f", avg / speed) } },
+      { { "production-plus.lg-t-bots" }, LG.fmt(total), nil, { "production-plus.lg-t-bots-tooltip" } },
+      { { "production-plus.lg-t-busy" }, string.format("%d%% · %d%%", math.floor(busy / math.max(total, 1) * 100 + 0.5), math.floor(peak * 100 + 0.5)), nil, { "production-plus.lg-t-busy-tooltip" } },
+      { { "production-plus.lg-t-moved" }, { "production-plus.lg-per-min", LG.fmt(ipm) }, nil, { "production-plus.lg-t-moved-tooltip" } },
+      { { "production-plus.lg-t-trip" }, { "production-plus.lg-trip", LG.fmt(avg), string.format("%.0f", avg / speed) }, nil, { "production-plus.lg-t-trip-tooltip" } },
+      table.unpack((function() local ok, t = pcall(LG.research_tiles, player, net); return ok and t or {} end)())
     })
     local list, botsum = {}, 0
     for nm, p in pairs(per) do
@@ -8656,10 +9981,10 @@ function LG.sub_fill(body, player, st, view)
     for _, s in pairs(ring or {}) do peakq = math.max(peakq, s[3] or 0) end
     for _, p in ipairs(c.ports) do if p.e < 0.5 then low = low + 1 end end
     u.tiles({
-      { { "production-plus.lg-t-ports" }, tostring(#c.ports) },
-      { { "production-plus.lg-t-charging" }, string.format("%d · %d", nd.c or 0, nd.q or 0) },
-      { { "production-plus.lg-t-peakq" }, tostring(peakq), peakq > 20 and WARN or nil },
-      { { "production-plus.lg-t-lowe" }, tostring(low), low > 0 and WARN or nil },
+      { { "production-plus.lg-t-ports" }, tostring(#c.ports), nil, { "production-plus.lg-t-ports-tooltip" } },
+      { { "production-plus.lg-t-charging" }, string.format("%d · %d", nd.c or 0, nd.q or 0), nil, { "production-plus.lg-t-charging-tooltip" } },
+      { { "production-plus.lg-t-peakq" }, tostring(peakq), peakq > 20 and WARN or nil, { "production-plus.lg-t-peakq-tooltip" } },
+      { { "production-plus.lg-t-lowe" }, tostring(low), low > 0 and WARN or nil, { "production-plus.lg-t-lowe-tooltip" } },
     })
     table.sort(c.ports, function(a, b)
       local sa, sb = a.q * 2 + (a.e < 0.5 and 10 or 0) + a.c, b.q * 2 + (b.e < 0.5 and 10 or 0) + b.c
@@ -8709,10 +10034,10 @@ function LG.sub_fill(body, player, st, view)
     end
     table.sort(order, function(a, b) return a.rate > b.rate end)
     u.tiles({
-      { { "production-plus.lg-t-routes" }, tostring(#routes) },
-      { { "production-plus.lg-t-moved" }, { "production-plus.lg-per-min", LG.fmt(total) } },
-      { { "production-plus.lg-t-longest" }, { "production-plus.lg-tiles", LG.fmt(longest) } },
-      { { "production-plus.lg-t-belts" }, tostring(belts), belts > 0 and WARN or nil },
+      { { "production-plus.lg-t-routes" }, tostring(#routes), nil, { "production-plus.lg-t-routes-tooltip" } },
+      { { "production-plus.lg-t-moved" }, { "production-plus.lg-per-min", LG.fmt(total) }, nil, { "production-plus.lg-t-moved-tooltip" } },
+      { { "production-plus.lg-t-longest" }, { "production-plus.lg-tiles", LG.fmt(longest) }, nil, { "production-plus.lg-t-longest-tooltip" } },
+      { { "production-plus.lg-t-belts" }, tostring(belts), belts > 0 and WARN or nil, { "production-plus.lg-t-belts-tooltip" } },
     })
     local left, right = u.cols()
     if #routes == 0 then u.text(left, { "production-plus.lg-flow-none" }, CLR.LABEL) end
@@ -8732,7 +10057,7 @@ function LG.sub_fill(body, player, st, view)
           local fx, fy = (r.from.x1 + r.from.x2) / 2, (r.from.y1 + r.from.y2) / 2
           local tx, ty = (r.to.x1 + r.to.x2) / 2, (r.to.y1 + r.to.y2) / 2
           u.row(left, { { { "", "      ", r.from.name, " (", LG.place(player, fx, fy, surface), ")  →  ", r.to.name, " (", LG.place(player, tx, ty, surface), ")" }, 630, CLR.LABEL },
-            { { "production-plus.lg-per-min", LG.fmt(r.rate) }, 150 }, { { "production-plus.lg-tiles", LG.fmt(r.dd) }, 120 },
+            { { "production-plus.lg-per-min", LG.fmt(r.rate) }, 150 }, { { "production-plus.lg-tiles", LG.fmt(r.dd) }, 170 },
             { button = { pp = "lg_route", rk = r.from.key .. ">" .. r.to.key .. ">" .. r.item, s = view.surface }, tooltip = { "production-plus.lg-route-tooltip" } } },
             ptags(g.item), false)
         end
@@ -8782,10 +10107,10 @@ function LG.sub_fill(body, player, st, view)
     for c, v in pairs(causes) do if v > mv then main, mv = c, v end end
     local CC = { bots = WARN, storage = WARN, none = BAD, prod = BAD }
     u.tiles({
-      { { "production-plus.lg-t-short" }, LG.fmt(shortn), shortn > 0 and BAD or OK },
-      { { "production-plus.lg-t-missing" }, LG.fmt(miss) },
-      { { "production-plus.lg-t-incoming" }, LG.fmt(inc) },
-      { { "production-plus.lg-t-cause" }, main and { "production-plus.lg-cause-" .. main } or { "production-plus.lg-req-ok" }, main and CC[main] or OK },
+      { { "production-plus.lg-t-short" }, LG.fmt(shortn), shortn > 0 and BAD or OK, { "production-plus.lg-t-short-tooltip" } },
+      { { "production-plus.lg-t-missing" }, LG.fmt(miss), nil, { "production-plus.lg-t-missing-tooltip" } },
+      { { "production-plus.lg-t-incoming" }, LG.fmt(inc), nil, { "production-plus.lg-t-incoming-tooltip" } },
+      { { "production-plus.lg-t-cause" }, main and { "production-plus.lg-cause-" .. main } or { "production-plus.lg-req-ok" }, main and CC[main] or OK, { "production-plus.lg-t-cause-tooltip" } },
     })
     local left, right = u.cols()
     if #rows == 0 then u.text(left, { "production-plus.lg-req-none" }, OK) end
@@ -8873,10 +10198,10 @@ function LG.sub_fill(body, player, st, view)
     local trash = 0
     for _, e in pairs(trips) do if c.set[e.dst] then trash = trash + e.n end end
     u.tiles({
-      { { "production-plus.lg-t-storage" }, tostring(si.chests), si.chests == 0 and BAD or nil },
-      { { "production-plus.lg-t-full" }, string.format("%d%%", math.floor(full * 100 + 0.5)), full > 0.95 and BAD or (full > 0.8 and WARN or nil) },
-      { { "production-plus.lg-t-junk" }, tostring(#si.junk), #si.junk > 0 and WARN or nil },
-      { { "production-plus.lg-t-trash" }, { "production-plus.lg-per-min", LG.fmt(trash / covered) } },
+      { { "production-plus.lg-t-storage" }, tostring(si.chests), si.chests == 0 and BAD or nil, { "production-plus.lg-t-storage-tooltip" } },
+      { { "production-plus.lg-t-full" }, string.format("%d%%", math.floor(full * 100 + 0.5)), full > 0.95 and BAD or (full > 0.8 and WARN or nil), { "production-plus.lg-t-full-tooltip" } },
+      { { "production-plus.lg-t-junk" }, tostring(#si.junk), #si.junk > 0 and WARN or nil, { "production-plus.lg-t-junk-tooltip" } },
+      { { "production-plus.lg-t-trash" }, { "production-plus.lg-per-min", LG.fmt(trash / covered) }, nil, { "production-plus.lg-t-trash-tooltip" } },
     })
     table.sort(c.chests, function(a, b) return a.fill > b.fill end)
     local left, right = u.cols()
@@ -8925,6 +10250,14 @@ function LG.map(player, st, key)
   local _, _, box = LG.center(net)
   local surface = game.surfaces[st.lg_view.surface]
   PT.focus(player, surface, box[1] - 30, box[2] - 30, box[3] + 30, box[4] + 30, 0)
+end
+
+-- Centre the map view on (x, y) at the zoom the player has now (switching the view resets it).
+function LG.go_keep_zoom(player, x, y, sname)
+  local z
+  pcall(function() if player.controller_type == defines.controllers.remote then z = player.zoom end end)
+  LG.go(player, x, y, sname)
+  if z then pcall(function() player.zoom = z end) end
 end
 
 function LG.go(player, x, y, sname)
@@ -9015,7 +10348,7 @@ function LG.tr_build(player, st, surface)
       r.p2 = { qx + nx * off, qy + ny * off }
     end
   end
-  return { areas = areas, routes = routes, minutes = minutes, sc = sc, t = game.tick }
+  return { areas = areas, routes = routes, minutes = minutes, sc = sc, t = game.tick, colors = colors }
 end
 
 function LG.tr_clear(st)
@@ -9026,6 +10359,7 @@ end
 
 function LG.tr_finish(player, st)
   if not st then return end
+  st.tr_out = nil
   LG.tr_clear(st)
   if player and player.valid then LG.tr_lock_release(player, st) end
   local had = st.tr_map
@@ -9048,9 +10382,49 @@ function LG.tr_involved(m, r)
   return false
 end
 
+-- Keep after closing the map: the overlay is on and the player is out of the map.
+function LG.tr_away(player, st)
+  if not (st and st.tr_keep and st.tr_map and player and player.valid) then return false end
+  local away = false
+  pcall(function() away = player.controller_type ~= defines.controllers.remote end)
+  return away
+end
+
+-- Kept on outside the map, on another planet: start over there.
+function LG.tr_resurface(player, st)
+  local m = st.tr_map
+  LG.tr_clear(st)
+  m.surface, m.sel = player.surface.name, nil
+  m.data = LG.tr_build(player, st, player.surface)
+  st.tr_rm_now = nil
+  LG.tr_draw(player, st)
+  st.tr_rm_now = LG.tr_rm(player, st)
+end
+
+-- Map closed with Keep on: drawings move to the world view, panels close, clicks go to the game.
+function LG.tr_leave(player, st)
+  st.tr_out = true
+  LG.tr_lock_release(player, st)
+  EV.panel_close(player, st)
+  if player.surface.name ~= st.tr_map.surface then LG.tr_resurface(player, st) end
+  LG.tr_follow_view(player, st)
+  GR.ov_refresh(player)
+end
+
+-- Map opened again: back to the map drawing, panels and options as before.
+function LG.tr_back(player, st)
+  st.tr_out = nil
+  if player.surface.name ~= st.tr_map.surface then LG.tr_resurface(player, st) end
+  LG.tr_lock_apply(player, st)
+  LG.tr_follow_view(player, st)
+  LG.tr_panel(player, st)
+  GR.ov_refresh(player)
+end
+
 -- Where the overlay draws: the map drawing only, or (Show in world view on) whichever
 -- view the player is in right now.
 function LG.tr_rm(player, st)
+  if LG.tr_away(player, st) then return "game" end
   if not st.tr_world then return "chart" end
   local mode
   pcall(function() mode = player.render_mode end)
@@ -9243,13 +10617,16 @@ function LG.tr_draw(player, st)
   end
 
   local data, s = m.data, m.sel
-  -- cluster boxes (outline and name)
+  local sel_a = LG.tr_sel_area(m)
+  local pick = s and s.t == "chest" and s.un or nil
+  -- cluster boxes (outline and name); with one chest picked its box steps back
   for _, a in ipairs(data.areas) do
-    local on = s and s.t == "area" and s.key == a.key
-    group("a:" .. a.key, { a.x1, a.y1, a.x2, a.y2, a.name, a.kind, a.state or 0, on or false }, function()
+    local on = sel_a == a
+    local dim = on and pick ~= nil
+    group("a:" .. a.key, { a.x1, a.y1, a.x2, a.y2, a.name, a.kind, a.state or 0, on or false, dim or false }, function()
       local st_c = a.kind == "req" and LG.CL_STATE[a.state or 0] or nil
-      local edge = on and GR.YELLOW or (st_c and a.state > 0 and st_c) or { 0.6, 0.6, 0.6 }
-      local ew = on and 12 or ((a.state or 0) > 0 and 8 or 4)
+      local edge = dim and LG.tr_rgba(GR.YELLOW, 0.45) or on and GR.YELLOW or (st_c and a.state > 0 and st_c) or { 0.6, 0.6, 0.6 }
+      local ew = dim and 6 or on and 12 or ((a.state or 0) > 0 and 8 or 4)
       if a.kind == "req" and a.state == 2 and not on then
         -- nothing arriving: dashed red outline
         local c = { { a.x1, a.y1 }, { a.x2, a.y1 }, { a.x2, a.y2 }, { a.x1, a.y2 } }
@@ -9259,7 +10636,7 @@ function LG.tr_draw(player, st)
       else
         add(rendering.draw_rectangle, { color = edge, width = ew, filled = false, left_top = { a.x1, a.y1 }, right_bottom = { a.x2, a.y2 } })
       end
-      add(rendering.draw_text, { text = a.name, color = on and GR.YELLOW or (st_c and a.state > 0 and st_c or { 0.85, 0.85, 0.85 }),
+      add(rendering.draw_text, { text = a.name, color = dim and LG.tr_rgba(GR.YELLOW, 0.6) or on and GR.YELLOW or (st_c and a.state > 0 and st_c or { 0.85, 0.85, 0.85 }),
         target = { a.x1, a.y1 - 3 }, scale = 2, scale_with_zoom = true, use_rich_text = true })
     end)
   end
@@ -9314,20 +10691,109 @@ function LG.tr_draw(player, st)
       port(r.p2[1], r.p2[2], rad + 0.35, r.color)
     end)
   end
-  -- requester fill bars last: they change the most, so a refresh rarely has to restack
+  -- belts: the selected provider area's (or chest's) traced belts in its item's colour, with a
+  -- red cross where a trace stopped; belts marked with the Belt walk tool always, in cyan
+  local sel_area
+  if s and s.t == "area" then
+    for _, a in ipairs(data.areas) do if a.key == s.key then sel_area = a break end end
+  end
+  local tl, stops, vias = {}, {}, {}
+  local tcol
+  if sel_area and sel_area.kind ~= "req" then
+    tcol = (data.colors and sel_area.main and data.colors[sel_area.main]) or LG.OTHER
+    -- chests of one area often share a belt: each line and cross once
+    local seen = {}
+    for _, mb in ipairs(sel_area.members) do
+      local r = storage.lg_trace and storage.lg_trace[mb.un]
+      if r then
+        for _, l in ipairs(r.lines or {}) do
+          local k = string.format("%.1f,%.1f,%.1f,%.1f", l[1], l[2], l[3], l[4])
+          if not seen[k] then seen[k] = true; tl[#tl + 1] = l end
+        end
+        if r.stop then
+          local k = string.format("x%.1f,%.1f", r.stop[1], r.stop[2])
+          if not seen[k] then seen[k] = true; stops[#stops + 1] = r.stop end
+        end
+        for _, v in ipairs(r.via or {}) do
+          local k = string.format("v%.1f,%.1f", v[1], v[2])
+          if not seen[k] then seen[k] = true; vias[#vias + 1] = v end
+        end
+      end
+    end
+  elseif s and s.t == "chest" then
+    local r = storage.lg_trace and storage.lg_trace[s.un]
+    if r then
+      tl, stops, vias = r.lines or {}, r.stop and { r.stop } or {}, r.via or {}
+      tcol = (r.main and data.colors and data.colors[r.main]) or LG.OTHER
+    end
+  end
+  if #tl > 0 or #stops > 0 then
+    group("bt:sel", { tl, stops, tcol, vias }, function()
+      for _, l in ipairs(tl) do
+        add(rendering.draw_line, { color = T.BG, width = LG.BW.W + 10, from = { l[1], l[2] }, to = { l[3], l[4] } })
+      end
+      for _, l in ipairs(tl) do
+        add(rendering.draw_line, { color = tcol, width = LG.BW.W, from = { l[1], l[2] }, to = { l[3], l[4] } })
+      end
+      for _, p in ipairs(LG.line_ends(tl)) do port(p[1], p[2], LG.BW.PORT, tcol) end
+      -- chests the trace went through: where the line turns from belts to the chest's feeders
+      for _, p in ipairs(vias) do port(p[1], p[2], LG.BW.PORT, tcol) end
+      for _, p in ipairs(stops) do
+        local d = 0.45
+        add(rendering.draw_line, { color = { 0.95, 0.25, 0.2 }, width = 8, from = { p[1] - d, p[2] - d }, to = { p[1] + d, p[2] + d } })
+        add(rendering.draw_line, { color = { 0.95, 0.25, 0.2 }, width = 8, from = { p[1] - d, p[2] + d }, to = { p[1] + d, p[2] - d } })
+      end
+    end)
+  end
+  local ml = LG.bw_lines(surface)
+  if #ml > 0 then
+    group("bt:marks", { ml }, function()
+      for _, l in ipairs(ml) do
+        add(rendering.draw_line, { color = LG.BW.COLOR, width = LG.BW.W, from = { l[1], l[2] }, to = { l[3], l[4] } })
+      end
+      for _, p in ipairs(LG.line_ends(ml)) do port(p[1], p[2], LG.BW.PORT, LG.BW.COLOR) end
+    end)
+  end
+  -- the picked chest: a bright outline in its own status colour
+  if pick and sel_a then
+    for _, mb in ipairs(sel_a.members) do
+      if mb.un == pick then
+        local c = sel_a.kind == "req" and LG.CL_STATE[mb.state or 0] or GR.YELLOW
+        local hw, hh = (mb.hw or 0.5) + 0.2, (mb.hh or 0.5) + 0.2
+        group("c:pick", { mb.x, mb.y, hw, hh, mb.state or 0 }, function()
+          add(rendering.draw_rectangle, { color = T.BG, width = 16, filled = false,
+            left_top = { mb.x - hw, mb.y - hh }, right_bottom = { mb.x + hw, mb.y + hh } })
+          add(rendering.draw_rectangle, { color = c, width = 8, filled = false,
+            left_top = { mb.x - hw, mb.y - hh }, right_bottom = { mb.x + hw, mb.y + hh } })
+        end)
+        break
+      end
+    end
+  end
+  -- requester meters last: they change the most, so a refresh rarely has to restack.
+  -- One segment per chest, each filled to that chest's requests in its own colour.
   for _, a in ipairs(data.areas) do
     if a.kind == "req" then
-      local fill = math.floor(math.min(1, a.fill or 0) * 100 + 0.5) / 100
-      group("b:" .. a.key, { a.x1, a.x2, a.y2, a.state or 0, fill }, function()
-        -- bar along the bottom edge: how full the requests are
-        local st_c = LG.CL_STATE[a.state or 0]
-        local bw = a.x2 - a.x1
-        local bh = math.max(1.2, math.min(5, bw * 0.06))
-        local by = a.y2 + 0.4
-        add(rendering.draw_rectangle, { color = T.BG, filled = true, left_top = { a.x1, by }, right_bottom = { a.x2, by + bh } })
-        if fill > 0 then
-          add(rendering.draw_rectangle, { color = LG.tr_rgba(st_c, 0.85), filled = true, left_top = { a.x1, by },
-            right_bottom = { a.x1 + bw * fill, by + bh } })
+      local mt = LG.tr_meter(a)
+      local mine = pick and sel_a == a and pick or nil
+      local inputs = { mt.x1, mt.x2, mt.y1, mt.y2, mine or 0 }
+      for _, sg in ipairs(mt.segs) do inputs[#inputs + 1] = { sg.x1, sg.x2, sg.fill, sg.state } end
+      group("b:" .. a.key, inputs, function()
+        add(rendering.draw_rectangle, { color = T.BG, filled = true, left_top = { mt.x1, mt.y1 }, right_bottom = { mt.x2, mt.y2 } })
+        for _, sg in ipairs(mt.segs) do
+          local lit = not mine or sg.un == mine
+          local c = LG.CL_STATE[sg.state]
+          -- the empty part of a segment, so the segments read apart
+          add(rendering.draw_rectangle, { color = LG.tr_rgba(c, lit and 0.22 or 0.1), filled = true,
+            left_top = { sg.x1, mt.y1 }, right_bottom = { sg.x2, mt.y2 } })
+          if sg.fill > 0 then
+            add(rendering.draw_rectangle, { color = LG.tr_rgba(c, lit and 0.85 or 0.3), filled = true,
+              left_top = { sg.x1, mt.y1 }, right_bottom = { sg.x1 + (sg.x2 - sg.x1) * sg.fill, mt.y2 } })
+          end
+          if mine and sg.un == mine then
+            add(rendering.draw_rectangle, { color = GR.YELLOW, width = 4, filled = false,
+              left_top = { sg.x1, mt.y1 }, right_bottom = { sg.x2, mt.y2 } })
+          end
         end
       end)
     end
@@ -9359,6 +10825,40 @@ function LG.tr_draw(player, st)
   st.tr_rm_now = rm
   LG.tr_labels(player, st)
   LG.tr_anim(st, game.tick)
+end
+
+-- A requester area's meter under its box: where it sits and one segment per chest (left to
+-- right as the chests stand; a wider gap where the row of chests has a gap). Too many chests
+-- for the width: one segment for the whole area.
+function LG.tr_meter(a)
+  local bw = a.x2 - a.x1
+  local bh = math.max(1.2, math.min(5, bw * 0.06))
+  local mt = { x1 = a.x1, x2 = a.x2, y1 = a.y2 + 0.4, y2 = a.y2 + 0.4 + bh, segs = {} }
+  local ms = a.members
+  local n = #ms
+  local g = math.min(0.25, bw * 0.02)
+  local gaps = {}
+  local total = 0
+  for i = 2, n do
+    local p, q = ms[i - 1], ms[i]
+    local apart = math.abs(q.x - p.x) - (p.hw or 0.5) - (q.hw or 0.5) > 0.3
+    gaps[i] = apart and g * 3 or g
+    total = total + gaps[i]
+  end
+  local w = n > 0 and (bw - total) / n or 0
+  local fill = math.floor(math.min(1, a.fill or 0) * 100 + 0.5) / 100
+  if n <= 1 or w < 0.3 then
+    mt.segs[1] = { x1 = a.x1, x2 = a.x2, fill = fill, state = a.state or 0, un = n == 1 and ms[1].un or nil }
+    return mt
+  end
+  local x = a.x1
+  for i, mb in ipairs(ms) do
+    if i > 1 then x = x + gaps[i] end
+    local f = math.floor(math.min(1, mb.fill or 0) * 100 + 0.5) / 100
+    mt.segs[i] = { x1 = x, x2 = x + w, fill = f, state = mb.state or 0, un = mb.un }
+    x = x + w
+  end
+  return mt
 end
 
 -- Boxed labels for the selected routes, sized in tiles from the route's length.
@@ -9529,21 +11029,112 @@ function LG.tr_details(player, st)
   LG.merge(det, rec, st.tr_det_sigs)
 end
 
+-- What one chest holds or asks for: icons and the main item's name.
+function LG.cl_contents(kind, mb)
+  if kind == "req" then
+    local list, main, mv = {}, nil, -1
+    for nm, v in pairs(mb.want or {}) do
+      list[#list + 1] = nm
+      if v > mv then main, mv = nm, v end
+    end
+    if not main then return { "", "?" } end
+    table.sort(list, function(x, y) return mb.want[x] > mb.want[y] end)
+    local icons = ""
+    for i = 1, math.min(3, #list) do icons = icons .. "[item=" .. list[i] .. "]" end
+    local proto = prototypes.item[main]
+    return { "", icons, " ", proto and proto.localised_name or main, #list > 1 and { "production-plus.lg-cl-more", #list - 1 } or "" }
+  end
+  local main = mb.main
+  if not main then return { "", "?" } end
+  local proto = prototypes.item[main]
+  return { "", "[item=" .. main .. "] ", proto and proto.localised_name or main }
+end
+
+-- The details of one chest of an area, shaped like an area: its own requests, and only the
+-- trips to or from it on the area's routes.
+function LG.tr_chest_view(m, a, mb, idx)
+  local hw, hh = mb.hw or 0.5, mb.hh or 0.5
+  local v = { kind = a.kind, key = a.key, members = { mb }, min = a.min, chest = mb.un,
+    x1 = mb.x - hw, x2 = mb.x + hw, y1 = mb.y - hh, y2 = mb.y + hh, inn = {}, out = {}, routes = {} }
+  local mins = math.max(a.min or 1, 1 / 6)
+  for _, r in ipairs(m.data.routes) do
+    if r.to.key == a.key or r.from.key == a.key then
+      local n = 0
+      for _, e in ipairs(r.trips or {}) do
+        if e.dst == mb.un then v.inn[r.item] = (v.inn[r.item] or 0) + e.n; n = n + e.n end
+        if e.src == mb.un then v.out[r.item] = (v.out[r.item] or 0) + e.n; n = n + e.n end
+      end
+      if n > 0 then
+        v.routes[#v.routes + 1] = { item = r.item, from = r.from, to = r.to, key = r.key,
+          rate = (r.n and r.n > 0) and r.rate * n / r.n or n / mins }
+      end
+    end
+  end
+  local tin = 0
+  for _, x in pairs(v.inn) do tin = tin + x end
+  v.rate_in = tin / mins
+  if a.kind == "req" then
+    v.want, v.have, v.inc = mb.want or {}, {}, mb.inc or {}
+    for nm, w in pairs(v.want) do v.have[nm] = math.min((mb.have or {})[nm] or 0, w) end
+    v.fill, v.state = mb.fill or 0, mb.state or 0
+  else
+    v.main, v.machines, v.cap = mb.main, mb.machines, mb.cap
+  end
+  v.long = { "production-plus.tr-det-chest-head", idx, #a.members, LG.cl_contents(a.kind, mb) }
+  v.name = v.long
+  return v
+end
+
+-- The chest picker's line for chest i: number, contents and (requesters) how full.
+function LG.tr_chest_item(a, i)
+  local mb = a.members[i]
+  if a.kind == "req" then
+    return { "production-plus.tr-det-chest-req", i, LG.cl_contents("req", mb), math.floor((mb.fill or 0) * 100 + 0.5) }
+  end
+  return { "production-plus.tr-det-chest-prov", i, LG.cl_contents(a.kind, mb) }
+end
+
 function LG.tr_details_fill(player, st, det)
   local m = st.tr_map
-  local a = LG.tr_sel_area(m)
-  if not a then return end
+  local area = LG.tr_sel_area(m)
+  if not area then return end
+  -- one chest picked: everything below is about that chest
+  local s = m.sel
+  local idx
+  if s and s.t == "chest" then
+    for i, p in ipairs(area.members) do if p.un == s.un then idx = i break end end
+  end
+  local a = idx and LG.tr_chest_view(m, area, area.members[idx], idx) or area
   local W = EV.P.W + 120
   local CW = W - 30    -- inside the scroll pane: its padding and scroll bar
   local head = det.add { type = "flow", direction = "horizontal" }
   head.style.vertical_align = "center"
   head.style.top_margin = 8
-  local hl = head.add { type = "label", style = "caption_label", caption = a.long or a.name }
+  -- click the name: centre the map on the chest (or the whole area)
+  local cx, cy = (a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2
+  local hl = head.add { type = "label", style = "caption_label", caption = a.long or a.name,
+    tags = { pp = "tr_center", x = cx, y = cy, s = m.surface }, tooltip = { "production-plus.tr-det-center-tooltip" } }
   hl.style.maximal_width = W - 30
   local push = head.add { type = "empty-widget" }
   push.style.horizontally_stretchable = true
   head.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close", tags = { pp = "tr_unsel" },
     tooltip = { "production-plus.tr-det-close-tooltip" } }
+  -- chest picker: all chests, or one (highlighted on the map, the view doesn't move)
+  if #area.members > 1 then
+    local row = det.add { type = "flow", direction = "horizontal" }
+    row.style.vertical_align = "center"
+    row.style.horizontal_spacing = 4
+    row.add { type = "sprite-button", style = "tool_button", sprite = pick_sprite("utility/left_arrow", "utility/questionmark"),
+      tags = { pp = "tr_chest_step", d = -1 }, tooltip = { "production-plus.tr-det-prev" } }
+    local items = { { "production-plus.tr-det-all", #area.members } }
+    for i = 1, #area.members do items[#items + 1] = LG.tr_chest_item(area, i) end
+    local dd = row.add { type = "drop-down", items = items, selected_index = (idx or 0) + 1, tags = { pp = "tr_chest_dd" },
+      tooltip = { "production-plus.tr-det-pick-tooltip" } }
+    dd.style.horizontally_stretchable = true
+    dd.style.maximal_width = W - 64
+    row.add { type = "sprite-button", style = "tool_button", sprite = pick_sprite("utility/right_arrow", "utility/questionmark"),
+      tags = { pp = "tr_chest_step", d = 1 }, tooltip = { "production-plus.tr-det-next" } }
+  end
   local inner = det.add { type = "frame", style = "inside_deep_frame", direction = "vertical" }
   local sp = inner.add { type = "scroll-pane", vertical_scroll_policy = "auto", horizontal_scroll_policy = "never" }
   sp.style.maximal_height = 10 * EV.P.ROW_H
@@ -9640,7 +11231,7 @@ function LG.tr_details_fill(player, st, det)
   end
   -- routes in and out of this cluster
   local fed, goes = {}, {}
-  for _, r in ipairs(m.data.routes) do
+  for _, r in ipairs(a.routes or m.data.routes) do
     if r.to == a or (r.to.key == a.key) then fed[#fed + 1] = r end
     if r.from == a or (r.from.key == a.key) then goes[#goes + 1] = r end
   end
@@ -9788,6 +11379,7 @@ function LG.tr_details_fill(player, st, det)
         sub({ "production-plus.tr-det-untraced" })
       end
     end
+    for _, c in ipairs(LG.trace_note(a)) do sub(c) end
     if #goes > 0 then
       section("tr-det-goes")
       route_groups(goes, "to")
@@ -9804,6 +11396,28 @@ function LG.tr_details_fill(player, st, det)
       end
     end
   end
+end
+
+-- What a provider area's traces filtered by past chests, and whether a limit stopped them.
+function LG.trace_note(a)
+  local items, set, src, dstop, none = {}, {}, nil, false, false
+  for _, mem in ipairs(a.members or {}) do
+    if mem.dstop then dstop = true end
+    if mem.fsrc == "none" then none = true
+    elseif mem.fsrc then
+      src = (src == nil or src == mem.fsrc) and mem.fsrc or "both"
+      for _, nm in ipairs(mem.flt or {}) do if not set[nm] then set[nm] = true; items[#items + 1] = nm end end
+    end
+  end
+  local out = {}
+  if #items > 0 then
+    local icons = ""
+    for i, nm in ipairs(items) do if i <= 6 then icons = icons .. "[item=" .. nm .. "]" end end
+    out[#out + 1] = { "production-plus.tr-det-filter", { "production-plus.tr-det-fsrc-" .. src }, icons }
+  end
+  if none then out[#out + 1] = { "production-plus.tr-det-fnone" }
+  elseif dstop then out[#out + 1] = { "production-plus.tr-det-dstop", LG.CHEST_DEPTH } end
+  return out
 end
 
 -- "140 tiles N" from an offset in tiles.
@@ -10033,17 +11647,92 @@ function LG.tr_pick(player, st, i, stay)
   LG.tr_details(player, st)
 end
 
--- Map click: a chest, else a trunk, else an area box; empty ground clears the selection.
-function LG.tr_click(player, st, x, y)
+-- Chest picker: i = 0 shows the whole area, else chest i is picked (highlighted; the view
+-- doesn't move).
+function LG.tr_pick_chest(player, st, i)
   local m = st.tr_map
-  if not (m and m.data) then return end
-  local sel
+  local a = m and LG.tr_sel_area(m)
+  if not a then return end
+  local mb = a.members[i]
+  if mb then
+    m.sel = { t = "chest", un = mb.un, area = a.key }
+  else
+    m.sel = { t = "area", key = a.key, x = (a.x1 + a.x2) / 2, y = (a.y1 + a.y2) / 2 }
+  end
+  LG.tr_draw(player, st)
+  LG.tr_mark_rows(st)
+  LG.tr_details(player, st)
+end
+
+-- Arrows: step through All chests, chest 1, 2, ... and round again.
+function LG.tr_step_chest(player, st, d)
+  local m = st.tr_map
+  local a = m and LG.tr_sel_area(m)
+  if not a then return end
+  local idx = 0
+  if m.sel.t == "chest" then
+    for i, p in ipairs(a.members) do if p.un == m.sel.un then idx = i break end end
+  end
+  local n = #a.members + 1
+  LG.tr_pick_chest(player, st, ((idx + d) % n + n) % n)
+end
+
+-- Map click: a chest, else a trunk, else an area box; empty ground clears the selection.
+-- After a rebuild: a selected box whose key changed (its chests regrouped) stays selected
+-- as whichever box now covers the same spot.
+function LG.tr_keep_sel(m)
+  local s = m.sel
+  if not (s and s.t == "area" and s.x) then return end
+  for _, a in ipairs(m.data.areas) do if a.key == s.key then return end end
+  local best
   for _, a in ipairs(m.data.areas) do
-    if x >= a.x1 and x <= a.x2 and y >= a.y1 and y <= a.y2 then
-      for _, p in ipairs(a.members) do
-        if math.abs(p.x - x) <= 1 and math.abs(p.y - y) <= 1 then sel = { t = "chest", un = p.un } break end
+    if s.x >= a.x1 and s.x <= a.x2 and s.y >= a.y1 and s.y <= a.y2 then
+      if not best or (a.x2 - a.x1) * (a.y2 - a.y1) < (best.x2 - best.x1) * (best.y2 - best.y1) then best = a end
+    end
+  end
+  if best then s.key = best.key end
+end
+
+-- What a click at (x, y) on the traffic overlay hits (a selection), or nil.
+-- A meter segment picks its chest. Otherwise boxes, as in the power overlay: the smallest
+-- box under the click first, each further click there steps to the next one; a chest of
+-- the selected box picks that chest.
+function LG.tr_hit(m, x, y)
+  local sel
+  local cur = LG.tr_sel_area(m)
+  for _, a in ipairs(m.data.areas) do
+    if a.kind == "req" and #a.members > 0 then
+      local mt = LG.tr_meter(a)
+      if y >= mt.y1 and y <= mt.y2 and x >= mt.x1 and x <= mt.x2 then
+        local best, bd
+        for _, sg in ipairs(mt.segs) do
+          local d = x < sg.x1 and sg.x1 - x or (x > sg.x2 and x - sg.x2 or 0)
+          if not bd or d < bd then best, bd = sg, d end
+        end
+        if best and best.un then return { t = "chest", un = best.un, area = a.key } end
+        return { t = "area", key = a.key }
       end
-      if sel then break end
+    end
+  end
+  local hits = {}
+  for i, a in ipairs(m.data.areas) do
+    if x >= a.x1 and x <= a.x2 and y >= a.y1 and y <= a.y2 then
+      hits[#hits + 1] = { a = a, i = i, size = (a.x2 - a.x1) * (a.y2 - a.y1) }
+    end
+  end
+  if #hits > 0 then
+    table.sort(hits, function(p, q) if p.size ~= q.size then return p.size < q.size end return p.i < q.i end)
+    local k0
+    for k, h in ipairs(hits) do if h.a == cur then k0 = k end end
+    if k0 then
+      for _, p in ipairs(cur.members) do
+        if math.abs(p.x - x) <= (p.hw or 0.5) and math.abs(p.y - y) <= (p.hh or 0.5) then
+          return { t = "chest", un = p.un, area = cur.key }
+        end
+      end
+      sel = { t = "area", key = hits[k0 % #hits + 1].a.key }
+    else
+      sel = { t = "area", key = hits[1].a.key }
     end
   end
   if not sel then
@@ -10061,9 +11750,16 @@ function LG.tr_click(player, st, x, y)
     end
     if best then sel = { t = "route", key = best.key } end
   end
-  if not sel then
+  return sel
+end
+
+function LG.tr_click(player, st, x, y)
+  local m = st.tr_map
+  if not (m and m.data) then return end
+  local sel = LG.tr_hit(m, x, y)
+  if sel and sel.t == "area" then
     for _, a in ipairs(m.data.areas) do
-      if x >= a.x1 and x <= a.x2 and y >= a.y1 and y <= a.y2 then sel = { t = "area", key = a.key } break end
+      if a.key == sel.key then sel.x, sel.y = (a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2 break end
     end
   end
   m.sel = sel
@@ -10090,22 +11786,25 @@ function LG.tr_tick(tick)
     local player = game.get_player(index)
     local st = player and get_state(index)
     local m = st and st.tr_map
+    local away = m and player.connected and LG.tr_away(player, st)
+    if away and player.surface.name ~= m.surface then LG.tr_resurface(player, st) end
     local in_map = m and player.connected and player.controller_type == defines.controllers.remote
       and player.surface and player.surface.name == m.surface
-    if not in_map then
+    if not (in_map or away) then
       if st then LG.tr_finish(player, st) end
       tp[index] = nil
     elseif tick - (m.data.t or 0) >= LG.TR.EVERY then
       m.data = LG.tr_build(player, st, game.surfaces[m.surface])
+      LG.tr_keep_sel(m)
       LG.tr_draw(player, st)
-      LG.tr_panel_update(player, st)
+      if not away then LG.tr_panel_update(player, st) end
     else
-      if tick % 60 == 0 then
+      if not away and tick % 60 == 0 then
         local pf = player.gui.screen[EV.P.NAME]
         if pf and pf.valid then EV.panel_place(player, pf) end
       end
       LG.tr_anim(st, tick, LG.tr_view(player))
-      if st.tr_world then LG.tr_follow_view(player, st) end
+      if st.tr_world or st.tr_keep then LG.tr_follow_view(player, st) end
     end
   end
 end
@@ -10148,11 +11847,17 @@ end
 if defines.events.on_player_controller_changed then
   script.on_event(defines.events.on_player_controller_changed, function(e)
     local player = game.get_player(e.player_index)
+    get_state(e.player_index).ctrl_tick = game.tick   -- (the window stays open across map open/close)
     if player and player.controller_type ~= defines.controllers.remote then
       local st = get_state(e.player_index)
       if st.vul_map or st.vul_panel then EV.vul_end(player, st) end
       if st.gr_map then GR.finish(player, st) end
-      if st.tr_map then LG.tr_finish(player, st) end
+      if st.tr_map then
+        if st.tr_keep then LG.tr_leave(player, st) else LG.tr_finish(player, st) end
+      end
+    elseif player then
+      local st = get_state(e.player_index)
+      if st.tr_map and st.tr_out then LG.tr_back(player, st) end
     end
   end)
 end
@@ -10343,6 +12048,7 @@ end
 
 build_window = function(player)
   local st = get_state(player.index)
+  TG.resize(player)
   -- each tab keeps its own time scale (shared by the Columns and Table views)
   st.scales = type(st.scales) == "table" and st.scales or {}
   local sk = st.scales[st.kind]
@@ -10362,7 +12068,18 @@ build_window = function(player)
   st.evo_view, st.pl_sum, st.pt_view = nil, nil, nil
 
   local frame = player.gui.screen.add { type = "frame", name = WINDOW, direction = "vertical" }
-  if location then frame.location = location else frame.auto_center = true end
+  if location then
+    -- keep the whole window on screen (it may just have grown with UI Tweaks)
+    pcall(function()
+      local res, sc = player.display_resolution, player.display_scale or 1
+      local ow, oh = (TG.TABLE_W + TG.CHROME_W) * sc, (TG.TABLE_H + TG.CHROME_H) * sc
+      local x, y = location.x or location[1], location.y or location[2]
+      x = math.max(0, math.min(x, math.floor(res.width - ow)))
+      y = math.max(0, math.min(y, math.floor(res.height - oh)))
+      location = { x = x, y = y }
+    end)
+    frame.location = location
+  else frame.auto_center = true end
 
   -- Title bar: [Columns] ==== title ==== [Table] [x]
   local bar = frame.add { type = "flow", direction = "horizontal" }
@@ -10396,11 +12113,14 @@ build_window = function(player)
   local power = st.kind == "power"
   local evo = st.kind == "evolution"
   local gk = graph_key(st)
+  -- narrower than standard (UI Tweaks): the time buttons, search and planet list narrow with
+  -- the window, so this row never holds it wider than its content
+  local kw = math.min(1, TG.TABLE_W / TG.BASE_W)
   for _, s in ipairs(SCALES) do
     local on = st.scale == s.key
     if evo and gk == "ten_minutes" and st.scale ~= "ten_minutes" then on = s.key == "ten_minutes" end
     local b = toggle_button(row, s.label, { pp = "scale", scale = s.key }, on and not power)
-    b.style.width = 96
+    b.style.width = math.floor(96 * kw)
     b.enabled = not power and not (evo and (s.key == "five_seconds" or s.key == "one_minute"))
   end
   local logi = st.kind == "logistics"
@@ -10410,7 +12130,7 @@ build_window = function(player)
   -- search
   local search = row.add { type = "textfield", name = "pp_search", text = st.search or "", tags = { pp = "search" },
     tooltip = { "production-plus.search-tooltip" } }
-  search.style.width = 200
+  search.style.width = math.floor(200 * kw)
   search.enabled = not power
   local clear = row.add { type = "sprite-button", style = "tool_button", sprite = "utility/close",
     tooltip = { "production-plus.search-clear-tooltip" }, tags = { pp = "search_clear" } }
@@ -10431,7 +12151,8 @@ build_window = function(player)
     if surface and s == surface then selected = #items end
   end
   st.surface_names = names
-  row.add { type = "drop-down", items = items, selected_index = selected, tags = { pp = "surface" } }
+  local sdd = row.add { type = "drop-down", items = items, selected_index = selected, tags = { pp = "surface" } }
+  if kw < 1 then sdd.style.width = math.floor(160 * kw) end
   if window_mode(player) ~= "plus-only" then
     row.add { type = "button", caption = { "production-plus.vanilla-view" }, tooltip = { "production-plus.vanilla-view-tooltip" }, tags = { pp = "vanilla" } }
   end
@@ -10494,7 +12215,12 @@ build_window = function(player)
   graph_tick(player, st, "open")
   storage.open[player.index] = true
   player.opened = frame
-  if st.settings_open then build_settings(player, st) end
+  if st.settings_open then
+    build_settings(player, st)
+    -- the window was just made again, on top: bring the kept settings window back in front
+    local sw = player.gui.screen.pp_settings
+    if sw and sw.valid then pcall(function() sw.bring_to_front() end) end
+  end
 end
 
 local function close_window(player)
@@ -10556,6 +12282,17 @@ local function place_settings(player)
   local f, main = player.gui.screen[SETTINGS], player.gui.screen[WINDOW]
   if not (f and f.valid and main and main.valid) then return end
   local sc = ui_scale(player)
+  -- dragged somewhere by the player: it stays there (kept on screen), not beside the window
+  local st = get_state(player.index)
+  local keep = st.settings_loc
+  if keep then
+    local res = player.display_resolution
+    local x = math.max(0, math.min(keep.x, res.width - math.floor(SETTINGS_W * sc)))
+    local y = math.max(0, math.min(keep.y, res.height - math.floor(200 * sc)))
+    local l = f.location
+    if not (l and l.x == x and l.y == y) then f.location = { x = x, y = y } end
+    return
+  end
   local loc = main.location or { x = 0, y = 0 }
   f.location = {
     x = loc.x + math.floor((TG.TABLE_W + 24 - 12 - SETTINGS_W) * sc),
@@ -10563,17 +12300,51 @@ local function place_settings(player)
   }
 end
 
+-- The settings' scroll pane only gets as tall as the room left below the window's top, so the
+-- window never reaches the screen's bottom edge (also redone right after it is dragged).
+function GR.fit_settings(player)
+  local f = player.gui.screen[SETTINGS]
+  if not (f and f.valid) then return end
+  pcall(function()
+    local res, sc = player.display_resolution, ui_scale(player)
+    local top = f.location and (f.location.y or f.location[2]) or 0
+    local room = math.floor((res.height - top) / sc) - 130   -- title bar, Close row, paddings, margin
+    f.pp_settings_scroll.style.maximal_height = math.max(200, room)
+  end)
+end
+
 local function pct_text(n) return string.format("%d%%", n) end
 
 build_settings = function(player, st)
-  destroy_settings(player)
   local main = player.gui.screen[WINDOW]
-  if not (main and main.valid) then return end
-  local f = player.gui.screen.add { type = "frame", name = SETTINGS, direction = "vertical",
-    caption = { "production-plus.settings" } }
-  f.style.width = SETTINGS_W
-  local inner = f.add { type = "frame", style = "inside_shallow_frame_with_padding", direction = "vertical" }
-  inner.style.horizontally_stretchable = true
+  if not (main and main.valid) then destroy_settings(player) return end
+  -- the window and its scroll pane are made once; after that the contents are recorded and
+  -- merged in place, so the scroll position never moves when a setting is clicked
+  local f = player.gui.screen[SETTINGS]
+  local real_inner
+  if f and f.valid then
+    local sp0 = f.pp_settings_scroll
+    real_inner = sp0 and sp0.valid and sp0.children[1]
+  end
+  if not (real_inner and real_inner.valid and st.settings_sigs) then
+    destroy_settings(player)
+    f = player.gui.screen.add { type = "frame", name = SETTINGS, direction = "vertical",
+      caption = { "production-plus.settings" } }
+    f.style.width = SETTINGS_W
+    -- the settings scroll once they'd reach past ~80% of the screen's height
+    local sp = f.add { type = "scroll-pane", name = "pp_settings_scroll", vertical_scroll_policy = "auto", horizontal_scroll_policy = "never" }
+    sp.style.horizontally_stretchable = true
+    real_inner = sp.add { type = "frame", style = "inside_shallow_frame_with_padding", direction = "vertical" }
+    real_inner.style.horizontally_stretchable = true
+    local bottom = f.add { type = "flow", direction = "horizontal" }
+    bottom.style.top_margin = 8
+    local push = bottom.add { type = "empty-widget" }
+    push.style.horizontally_stretchable = true
+    bottom.add { type = "button", caption = { "production-plus.close" }, tags = { pp = "settings" },
+      tooltip = { "production-plus.settings-close-tooltip" } }
+    st.settings_sigs = {}
+  end
+  local inner = LG.rec2({})
   local LW = 140   -- label column, the same in every group so the controls line up
   -- one group: a heading, a divider, then label / control rows
   local first = true
@@ -10609,7 +12380,9 @@ build_settings = function(player, st)
     items = { { "production-plus.wmode-plus" }, { "production-plus.wmode-vanilla" }, { "production-plus.wmode-plus-only" } } }
   dd.style.width = 240
 
-  name(t, "graph-scale")
+  -- (Graph scale: drawn in UI Tuning)
+  local function gscale_row(t)
+    name(t, "graph-scale")
   local r = t.add { type = "flow", direction = "horizontal" }
   r.style.vertical_align = "center"
   r.style.horizontal_spacing = 4
@@ -10625,6 +12398,8 @@ build_settings = function(player, st)
     tooltip = { "production-plus.graph-plus-tooltip" } }
   plus.style.width = 28
   plus.enabled = cur < GS.MAX
+
+  end
 
   -- Map overlay panel
   t = group("overlay")
@@ -10647,33 +12422,6 @@ build_settings = function(player, st)
     b.style.width = 56
     b.enabled = shown
   end
-  local N = GR.OV.NUDGE
-  for _, which in ipairs({ "bar", "col" }) do
-    name(t, "ov-offset-" .. which)
-    local orow = t.add { type = "flow", direction = "horizontal" }
-    orow.style.vertical_align = "center"
-    orow.style.horizontal_spacing = 2
-    local dx, dy = GR.ov_offset(player, which)
-    local live = shown and (which == "col" or not col_on)   -- the bar isn't shown while the column setting is on
-    for _, a in ipairs({ { "◀", -1, 0 }, { "▲", 0, -1 }, { "▼", 0, 1 }, { "▶", 1, 0 } }) do
-      local b = orow.add { type = "button", caption = a[1], tags = { pp = "ov_nudge", which = which, dx = a[2], dy = a[3] },
-        tooltip = { "production-plus.ov-nudge-tooltip" } }
-      b.style.width = 28
-      b.style.minimal_width = 0
-      b.style.padding = 0
-      b.enabled = live and ((a[2] < 0 and dx > -N.MAX_X) or (a[2] > 0 and dx < N.MAX_X) or (a[3] < 0 and dy > -N.MAX_Y) or (a[3] > 0 and dy < N.MAX_Y))
-    end
-    local ol = orow.add { type = "label", caption = string.format("%d, %d", dx, dy), tooltip = { "production-plus.ov-offset-" .. which .. "-tooltip" } }
-    ol.style.width = 78
-    ol.style.horizontal_align = "center"
-    if not live then ol.style.font_color = CLR.LABEL end
-    local rb = orow.add { type = "button", caption = { "production-plus.ov-offset-reset" }, tags = { pp = "ov_nudge", which = which, reset = true },
-      tooltip = { "production-plus.ov-offset-reset-tooltip" } }
-    rb.style.width = 60
-    rb.style.minimal_width = 0
-    rb.enabled = live and (dx ~= 0 or dy ~= 0)
-  end
-
   -- Logistics traffic (how far provider chests are traced up their belts)
   t = group("traffic")
   name(t, "belt-walk")
@@ -10693,14 +12441,45 @@ build_settings = function(player, st)
   bplus.style.width = 28
   bplus.enabled = bw < LG.BELT.MAX
 
-  local bottom = f.add { type = "flow", direction = "horizontal" }
-  bottom.style.top_margin = 8
-  local push = bottom.add { type = "empty-widget" }
-  push.style.horizontally_stretchable = true
-  bottom.add { type = "button", caption = { "production-plus.close" }, tags = { pp = "settings" },
-    tooltip = { "production-plus.settings-close-tooltip" } }
+  name(t, "bw-marks")
+  local mr = t.add { type = "flow", direction = "horizontal" }
+  mr.style.vertical_align = "center"
+  mr.style.horizontal_spacing = 8
+  local nm = LG.bw_count()
+  local ml = mr.add { type = "label", caption = { "production-plus.bw-marks-n", nm } }
+  ml.style.width = 120
+  local cb = mr.add { type = "button", caption = { "production-plus.bw-clear" }, tags = { pp = "bw_clear" },
+    tooltip = { "production-plus.bw-clear-tooltip" } }
+  cb.style.minimal_width = 0
+  cb.style.width = 100
+  cb.enabled = nm > 0
 
+  -- UI Tuning: everything that positions or sizes the UI, collapsible, in fixed subgroups
+  -- sorted by where it shows
+  local tun_open = read_setting(player, "pp-ui-tuning") == true
+  do
+    local line = inner.add { type = "line", direction = "horizontal" }
+    line.style.top_margin = 6
+    line.style.bottom_margin = 2
+    -- the arrow and the heading beside it both open and close the section
+    local hr = inner.add { type = "flow", direction = "horizontal" }
+    hr.style.vertical_align = "center"
+    hr.style.horizontal_spacing = 6
+    local hb = hr.add { type = "button", caption = tun_open and "▼" or "▶", tags = { pp = "ui_tuning" } }
+    hb.style.width = 24
+    hb.style.height = 24
+    hb.style.minimal_width = 0
+    hb.style.padding = 0
+    hr.add { type = "label", style = "caption_label", caption = { "production-plus.settings-group-tuning" }, tags = { pp = "ui_tuning" } }
+  end
+  if tun_open then
+    st.gscale_now = graph_scale(player, st)
+    GR.ui_tuning(player, st, inner, LW, gscale_row)
+  end
+
+  LG.merge(real_inner, inner, st.settings_sigs)
   place_settings(player)
+  GR.fit_settings(player)
 end
 
 local function set_settings_open(player, st, open)
@@ -10719,7 +12498,14 @@ end
 
 script.on_event(defines.events.on_gui_location_changed, function(e)
   local el = e.element
-  if el and el.valid and el.name == WINDOW then place_settings(game.get_player(e.player_index)) end
+  if not (el and el.valid) then return end
+  if el.name == WINDOW then place_settings(game.get_player(e.player_index))
+  elseif el.name == SETTINGS then
+    -- the player moved the settings window: remember where (saved with the player's state)
+    local l = el.location
+    if l then get_state(e.player_index).settings_loc = { x = l.x, y = l.y } end
+    GR.fit_settings(game.get_player(e.player_index))
+  end
 end)
 
 script.on_event(defines.events.on_player_display_scale_changed or defines.events.on_player_display_resolution_changed, function(e)
@@ -10748,9 +12534,29 @@ end)
 script.on_event(defines.events.on_gui_opened, function(e)
   if e.gui_type == defines.gui_type.entity then
     local st = get_state(e.player_index)
-    if st.vul_map or st.vul_panel then EV.vul_end(game.get_player(e.player_index), st) end
-    if st.gr_map then GR.finish(game.get_player(e.player_index), st) end
-    if st.tr_map then LG.tr_finish(game.get_player(e.player_index), st) end
+    -- a click on something the traffic overlay draws goes to the overlay, not the entity
+    -- under it: close the entity's window; the click is handled next tick as usual
+    -- (the click may be seen before or after the window opens: without one this tick,
+    -- the entity's own position stands in for it)
+    local away = st.tr_map and LG.tr_away(game.get_player(e.player_index), st)
+    -- opened with Shift-click: the building wins over the overlay
+    if st.tr_skip == e.tick then return end
+    if st.tr_map and st.tr_map.data and not away then
+      local c = st.vul_click
+      if not (c and c.tick == e.tick) and e.entity and e.entity.valid then
+        local p = e.entity.position
+        c = { tick = e.tick, x = p.x, y = p.y }
+      end
+      if c and LG.tr_hit(st.tr_map, c.x, c.y) then
+        local player = game.get_player(e.player_index)
+        if player then player.opened = nil end
+        st.vul_click = st.vul_click and st.vul_click.tick == e.tick and st.vul_click or c
+        storage.vul_clicks = storage.vul_clicks or {}
+        storage.vul_clicks[e.player_index] = true
+        return
+      end
+    end
+    -- any other building or chest opens as usual, and the overlay stays on
     return
   end
   if e.gui_type ~= defines.gui_type.production then return end
@@ -10772,19 +12578,47 @@ script.on_event(defines.events.on_gui_opened, function(e)
   build_window(player)
 end)
 
-script.on_event(defines.events.on_gui_closed, function(e)
-  local el = e.element
-  if not (el and el.valid and el.name == WINDOW) then return end
-  local st = get_state(e.player_index)
+-- Closing the window (Esc, or the game closing it): done one tick later, because opening
+-- or closing the map also closes the player's open GUI. When the map was just opened or
+-- closed, the window stays and is made the open GUI again (so Esc still closes it).
+function GR.close_now(index)
+  local st = get_state(index)
+  local player = game.get_player(index)
   st.closed_tick = game.tick
-  el.destroy()
-  local sw = game.get_player(e.player_index).gui.screen.pp_settings
+  local el = player and player.gui.screen[WINDOW]
+  if el and el.valid then el.destroy() end
+  local sw = player and player.gui.screen.pp_settings
   if sw and sw.valid then sw.destroy() end
   st.settings_open = nil
   clear_graphs(st)
   st.views = {}
   st.power_view = nil
-  storage.open[e.player_index] = nil
+  storage.open[index] = nil
+end
+
+function GR.close_step()
+  local q = storage.pp_close_q
+  if not (q and next(q)) then return end
+  for index, t in pairs(q) do
+    if game.tick > t then
+      q[index] = nil
+      local st = get_state(index)
+      local player = game.get_player(index)
+      local frame = player and player.valid and player.gui.screen[WINDOW]
+      if frame and frame.valid and st.ctrl_tick and math.abs(st.ctrl_tick - t) <= 1 then
+        pcall(function() player.opened = frame end)
+      else
+        GR.close_now(index)
+      end
+    end
+  end
+end
+
+script.on_event(defines.events.on_gui_closed, function(e)
+  local el = e.element
+  if not (el and el.valid and el.name == WINDOW) then return end
+  storage.pp_close_q = storage.pp_close_q or {}
+  storage.pp_close_q[e.player_index] = game.tick
 end)
 
 ---------------------------------------------------------------------------
@@ -10893,6 +12727,10 @@ on_click = function(e)
     EV.panel_step(player, st, tags.dir)
   elseif action == "tr_pick" then
     LG.tr_pick(player, st, tags.i)
+  elseif action == "tr_center" then
+    LG.go_keep_zoom(player, tags.x, tags.y, tags.s)
+  elseif action == "tr_chest_step" then
+    LG.tr_step_chest(player, st, tags.d)
   elseif action == "tr_close" then
     LG.tr_finish(player, st)
   elseif action == "tr_unsel" then
@@ -10935,11 +12773,24 @@ on_click = function(e)
   elseif action == "ov_collapse" then
     write_setting(player, "pp-ov-collapsed", tags.v == true)
     GR.ov_build(player)
-  elseif action == "tr_lock" then
+  elseif action == "tr_lock" and not LG.tr_away(player, st) then
     st.tr_lock = not st.tr_lock or nil
     if st.tr_lock then LG.tr_lock_apply(player, st) else st.tr_lim_saved = true; LG.tr_lock_release(player, st) end
     GR.ov_refresh(player)
-  elseif action == "tr_world" then
+  elseif action == "tr_tool" then
+    if not LG.tr_away(player, st) then LG.bw_give(player) end
+  elseif action == "tr_keep" then
+    st.tr_keep = not st.tr_keep or nil
+    -- turned off outside the map: nothing left to keep it on
+    if not st.tr_keep and st.tr_map and player.controller_type ~= defines.controllers.remote then
+      LG.tr_finish(player, st)
+    else
+      GR.ov_refresh(player)
+    end
+  elseif action == "bw_clear" then
+    LG.bw_clear_all()
+    build_settings(player, st)
+  elseif action == "tr_world" and not LG.tr_away(player, st) then
     st.tr_world = not st.tr_world or nil
     LG.tr_follow_view(player, st)
     GR.ov_refresh(player)
@@ -10989,7 +12840,7 @@ on_click = function(e)
     local which = tags.which or "col"
     local dx, dy = GR.ov_offset(player, which)
     if tags.reset then dx, dy = 0, 0 else
-      local step = e.shift and N.BIG or N.STEP
+      local step = e.control and N.FINE or (e.shift and N.BIG or N.STEP)
       dx = math.max(-N.MAX_X, math.min(N.MAX_X, dx + (tags.dx or 0) * step))
       dy = math.max(-N.MAX_Y, math.min(N.MAX_Y, dy + (tags.dy or 0) * step))
     end
@@ -10998,6 +12849,69 @@ on_click = function(e)
     build_settings(player, st)
     local of = player.gui.screen[GR.OV.NAME]
     if of and of.valid then GR.ov_place(player, of) end
+  elseif action == "ov_size" then
+    local S = GR.OV.SIZE
+    local step = e.shift and S.BIG or S.STEP
+    local v = math.max(S.MIN, math.min(S.MAX, GR.ov_size(player, tags.which) + (tags.dir or 0) * step))
+    write_setting(player, S.KEY[tags.which], v)
+    build_settings(player, st)
+    GR.ov_refresh(player)
+  elseif action == "ov_barw" then
+    local B = GR.OV.BARW
+    local step = e.shift and B.BIG or B.STEP
+    write_setting(player, "pp-ov-barw", math.max(B.MIN, math.min(B.MAX, GR.ov_barw(player) + (tags.dir or 0) * step)))
+    build_settings(player, st)
+    GR.ov_refresh(player)
+  elseif action == "ui_tuning" then
+    write_setting(player, "pp-ui-tuning", not (read_setting(player, "pp-ui-tuning") == true))
+    build_settings(player, st)
+  elseif action == "win_size" then
+    local key = tags.k == "h" and "pp-win-h" or "pp-win-w"
+    local mw, mh = TG.max_pct(player)
+    local lo, hi = tags.k == "h" and TG.SIZE.MIN_H or TG.SIZE.MIN_W, tags.k == "h" and mh or mw
+    local step = e.control and TG.SIZE.FINE or (e.shift and TG.SIZE.BIG or TG.SIZE.STEP)
+    write_setting(player, key, math.max(lo, math.min(hi, TG.pct(player, key) + (tags.dir or 0) * step)))
+    build_window(player)   -- same tab, view and selection; rebuilt at the new size
+  elseif action == "ui_load" then
+    local lo = GR.tun_get(player, tags.i)
+    if lo then
+      for _, k in ipairs(GR.TUN_KEYS) do
+        if k ~= "pp-graph-scale" and lo[k] ~= nil then write_setting(player, k, lo[k]) end
+      end
+      if lo["pp-graph-scale"] then set_graph_scale(player, st, math.max(GS.MIN, math.min(GS.MAX, lo["pp-graph-scale"]))) end
+      apply_zoom(player, st)
+      st.tun_confirm, st.tun_save_ask = nil, nil
+      GR.ov_refresh(player)
+      build_window(player)
+    end
+  elseif action == "ui_save" then
+    if GR.tun_get(player, tags.i) and not tags.sure then
+      st.tun_save_ask = tags.i   -- the slot holds something: ask first
+    else
+      write_setting(player, "pp-ui-load-" .. tags.i, GR.tun_ser(GR.tun_current(player, graph_scale(player, st))))
+      st.tun_save_ask = nil
+    end
+    build_settings(player, st)
+  elseif action == "ui_save_cancel" then
+    st.tun_save_ask = nil
+    build_settings(player, st)
+  elseif action == "ui_reset_cancel" then
+    st.tun_confirm = nil
+    build_settings(player, st)
+  elseif action == "ui_reset_all" and not tags.sure then
+    st.tun_confirm = true
+    build_settings(player, st)
+  elseif action == "ui_reset_all" then
+    st.tun_confirm = nil
+    for _, k in ipairs(GR.TUNING_INTS) do write_setting(player, k, 0) end
+    for _, k in pairs(GR.OV.SIZE.KEY) do write_setting(player, k, GR.OV.SIZE.DEF) end
+    write_setting(player, "pp-win-w", 100)
+    write_setting(player, "pp-win-h", 100)
+    st.settings_loc = nil   -- the settings window goes back beside the Production Plus window
+    set_graph_scale(player, st, 100)
+    apply_zoom(player, st)
+    GR.ov_refresh(player)
+    build_window(player)
   elseif action == "ov_show" then
     write_setting(player, "pp-ov-hidden", tags.v ~= true)
     if tags.v ~= true then GR.ov_end(player, st) end
@@ -11143,6 +13057,10 @@ script.on_event(defines.events.on_gui_selection_state_changed, function(e)
       update_anchor(player)
       if player.gui.screen[WINDOW] then build_window(player) end
     end
+    return
+  end
+  if el.tags.pp == "tr_chest_dd" then
+    LG.tr_pick_chest(player, st, el.selected_index - 1)
     return
   end
   if el.tags.pp == "surface" then
@@ -11322,6 +13240,8 @@ script.on_event(defines.events.on_tick, function(e)
   GR.ov_tick(e.tick)
   GR.ov_step()
   LG.tick(e.tick)
+  GR.close_step()
+  LG.bchg_step()
   LG.tr_tick(e.tick)
   local open = storage.open
   if not (open and next(open)) then return end
@@ -11337,6 +13257,7 @@ script.on_event(defines.events.on_tick, function(e)
       end
     else
       local st = get_state(index)
+      TG.resize(player)
       local perf = PERF[index]
       -- stagger players so they don't all refresh on the same tick
       local t = e.tick + index
@@ -11390,6 +13311,169 @@ script.on_event(defines.events.on_tick, function(e)
   end
 end)
 
+script.on_event(defines.events.on_player_selected_area, function(e) LG.bw_select(e, "line") end)
+-- a marked belt that's mined or destroyed loses its mark
+-- A belt piece (or balancer block) built, rotated, flipped or removed: noted here, handled on
+-- the next tick all together (a blueprint paste is one batch).
+function LG.bchg_note(ent, gone)
+  if not (ent and ent.valid) then return end
+  if not (LG.BELT_TYPES[ent.type] or LG.is_bal(ent)) then return end
+  storage.lg_bchg = storage.lg_bchg or {}
+  local q = storage.lg_bchg
+  local p = ent.position
+  q[#q + 1] = { s = ent.surface.name, x = p.x, y = p.y, e = (not gone) and ent or nil }
+end
+function LG.bw_built(e) LG.bchg_note(e.entity or e.created_entity) end
+
+-- Does belt piece ent hand items on to a marked piece (it feeds the mark, side-loads included)?
+function LG.bw_feeds_mark(m, ent)
+  local up = {}
+  for _, n in ipairs(LG.bw_next(ent, true)) do if n.valid and n.unit_number then up[n.unit_number] = true end end
+  for _, n in ipairs(LG.bw_next(ent)) do
+    if n.valid and n.unit_number and not up[n.unit_number] and m[n.unit_number] then return true end
+  end
+  return false
+end
+
+-- A new piece joining a mark, plus the unmarked pieces behind it back to the next marked
+-- piece (a re-route closing up). If the walk back never meets a mark, only the piece itself.
+function LG.bw_join_path(m, ent)
+  local par, list, head = { [ent.unit_number] = 0 }, { ent }, 1
+  while head <= #list and #list < 2000 do
+    local cur = list[head]
+    head = head + 1
+    for _, n in ipairs(LG.bw_next(cur, true)) do
+      if n.valid and n.unit_number and par[n.unit_number] == nil and LG.BELT_TYPES[n.type] then
+        if m[n.unit_number] then
+          local path, at = {}, cur
+          while at do
+            path[#path + 1] = at
+            local pu = par[at.unit_number]
+            at = (pu ~= 0) and pu or nil
+          end
+          return path
+        end
+        par[n.unit_number] = cur
+        list[#list + 1] = n
+      end
+    end
+  end
+  return { ent }
+end
+
+-- Distance from point (px, py) to the segment (ax, ay)-(bx, by).
+function LG.seg_dist(px, py, ax, ay, bx, by)
+  local dx, dy = bx - ax, by - ay
+  local l2 = dx * dx + dy * dy
+  local t = l2 > 0 and math.max(0, math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) or 0
+  local qx, qy = ax + t * dx - px, ay + t * dy - py
+  return math.sqrt(qx * qx + qy * qy)
+end
+
+LG.BCHG = { NEAR = 1.6, NEAR_CHEST = 3.5, PASSES = 30 }
+function LG.bchg_step()
+  local q = storage.lg_bchg
+  if not (q and #q > 0) then return end
+  storage.lg_bchg = nil
+  local by_surf = {}
+  for _, c in ipairs(q) do
+    by_surf[c.s] = by_surf[c.s] or {}
+    table.insert(by_surf[c.s], c)
+  end
+  for sname, list in pairs(by_surf) do
+    local surface = game.surfaces[sname]
+    if surface then
+      -- marks: rotated pieces re-stored, new pieces joining a marked line's flow marked
+      -- (side-loads included: the game counts them as inputs), neighbours' links refreshed
+      local m = storage.lg_marks and storage.lg_marks[sname]
+      if m and next(m) then
+        local changed = false
+        local fresh = {}
+        for _, c in ipairs(list) do if c.e and c.e.valid and c.e.unit_number then fresh[#fresh + 1] = c.e end end
+        for _, ent in ipairs(fresh) do
+          if ent.valid and LG.BELT_TYPES[ent.type] and not m[ent.unit_number] and LG.bw_feeds_mark(m, ent) then
+            for _, b in ipairs(LG.bw_join_path(m, ent)) do LG.bw_store(m, b) end
+            changed = true
+          end
+        end
+        -- re-store every marked piece that changed or touches a change (direction, links)
+        for _, ent in ipairs(fresh) do
+          if ent.valid and m[ent.unit_number] then LG.bw_store(m, ent); changed = true end
+          if ent.valid and LG.BELT_TYPES[ent.type] then
+            for _, n in ipairs(LG.bw_next(ent)) do
+              if n.valid and n.unit_number and m[n.unit_number] then LG.bw_store(m, n); changed = true end
+            end
+          end
+        end
+        for _, c in ipairs(list) do
+          if not c.e then
+            -- removed: marked pieces around it lose their link to it
+            pcall(function()
+              for _, n in ipairs(surface.find_entities_filtered { area = { { c.x - 1.6, c.y - 1.6 }, { c.x + 1.6, c.y + 1.6 } }, type = LG.BW.TYPES }) do
+                if n.valid and n.unit_number and m[n.unit_number] then LG.bw_store(m, n); changed = true end
+              end
+            end)
+          end
+        end
+        if changed then LG.bw_changed(surface) end
+      end
+      -- provider traces running past a change: redone right away
+      local hit = false
+      for _, r in pairs(storage.lg_trace or {}) do
+        if (r.surf == nil or r.surf == sname) and r.t and r.t >= 0 then
+          local near = false
+          for _, c in ipairs(list) do
+            if r.pos and math.abs(r.pos[1] - c.x) <= LG.BCHG.NEAR_CHEST and math.abs(r.pos[2] - c.y) <= LG.BCHG.NEAR_CHEST then near = true end
+            if not near and r.stop and math.abs(r.stop[1] - c.x) <= LG.BCHG.NEAR and math.abs(r.stop[2] - c.y) <= LG.BCHG.NEAR then near = true end
+            if not near then
+              for _, l in ipairs(r.lines or {}) do
+                if LG.seg_dist(c.x, c.y, l[1], l[2], l[3], l[4]) <= LG.BCHG.NEAR then near = true break end
+              end
+            end
+            if near then break end
+          end
+          if near then r.t = -LG.CL.TRACE_TTL; hit = true end
+        end
+      end
+      if hit then
+        storage.lg_tq_set = {}
+        for index in pairs(storage.tr_players or {}) do
+          local st = get_state(index)
+          if st and st.tr_map and st.tr_map.data and st.tr_map.surface == sname then st.tr_map.data.t = -LG.TR.EVERY end
+        end
+      end
+    end
+  end
+end
+
+function LG.bw_gone(e)
+  local ent = e.entity
+  LG.bchg_note(ent, true)
+  if not (ent and ent.valid and ent.unit_number and storage.lg_marks) then return end
+  local m = storage.lg_marks[ent.surface.name]
+  if m and m[ent.unit_number] then
+    m[ent.unit_number] = nil
+    if storage.lg_mark_lines then storage.lg_mark_lines[ent.surface.name] = nil end
+  end
+end
+function LG.bw_events()
+  local belt_filter = {}
+  for t in pairs(LG.BELT_TYPES) do belt_filter[#belt_filter + 1] = { filter = "type", type = t } end
+  belt_filter[#belt_filter + 1] = { filter = "type", type = "simple-entity-with-force" }   -- balancer blocks
+  for _, ev in ipairs({ "on_player_mined_entity", "on_robot_mined_entity", "on_entity_died", "script_raised_destroy" }) do
+    if defines.events[ev] then script.on_event(defines.events[ev], LG.bw_gone, belt_filter) end
+  end
+  for _, ev in ipairs({ "on_built_entity", "on_robot_built_entity", "script_raised_built", "script_raised_revive", "on_space_platform_built_entity" }) do
+    if defines.events[ev] then script.on_event(defines.events[ev], LG.bw_built, belt_filter) end
+  end
+  for _, ev in ipairs({ "on_player_rotated_entity", "on_player_flipped_entity" }) do
+    if defines.events[ev] then script.on_event(defines.events[ev], function(e) LG.bchg_note(e.entity) end) end
+  end
+end
+LG.bw_events()
+script.on_event(defines.events.on_player_alt_selected_area, function(e) LG.bw_select(e, "point") end)
+script.on_event(defines.events.on_player_reverse_selected_area, function(e) LG.bw_select(e, "unmark") end)
+script.on_event(defines.events.on_player_alt_reverse_selected_area, function(e) LG.bw_select(e, "unmark") end)
 script.on_event(defines.events.on_unit_group_finished_gathering, function(e) PL.group_set_off(e) end)
 script.on_event(defines.events.on_chunk_generated, function(e) PL.chunk_generated(e) end)
 script.on_event(defines.events.on_chunk_deleted, function(e) PL.chunk_deleted(e) end)

@@ -18,6 +18,38 @@ data:extend({
   sprite("pp-gear", "gear.png", 32),
 })
 
+-- Belt walk tool (0.3.4): picked up from the traffic overlay's options. Click a belt to let
+-- provider traces walk its whole line, Shift-click two belts for the stretch between them,
+-- right-click to undo. Lives only in the cursor.
+local belt_types = { "transport-belt", "underground-belt", "splitter", "linked-belt", "loader", "loader-1x1" }
+local function belt_select(color)
+  return { border_color = color, cursor_box_type = "entity", mode = { "any-entity" }, entity_type_filters = belt_types }
+end
+data:extend({
+  {
+    -- the game's cross-select image as the mouse cursor while the Belt walk tool is held
+    type = "mouse-cursor",
+    name = "pp-cross-select",
+    filename = "__core__/graphics/cross-select-x32.png",
+    hot_pixel_x = 16,
+    hot_pixel_y = 16,
+  },
+  {
+    type = "selection-tool",
+    name = "pp-belt-walk-tool",
+    mouse_cursor = "pp-cross-select",
+    icon = "__core__/graphics/cross-select-x32.png",
+    icon_size = 32,
+    flags = { "only-in-cursor", "not-stackable", "spawnable" },
+    hidden = true,
+    stack_size = 1,
+    select = belt_select({ 0.2, 0.9, 1 }),
+    alt_select = belt_select({ 0.2, 0.9, 1 }),
+    reverse_select = belt_select({ 1, 0.35, 0.3 }),
+    alt_reverse_select = belt_select({ 1, 0.35, 0.3 }),
+  },
+})
+
 local styles = data.raw["gui-style"].default
 styles.pp_cell = {
   type = "frame_style",
@@ -94,6 +126,9 @@ styles.pp_bar_mid = {
 -- Left-click on the map, used only while a territory map-view session is running.
 -- consuming = "none": the game and other mods still get the click.
 data:extend { { type = "custom-input", name = "pp-map-click", key_sequence = "mouse-button-1", consuming = "none" } }
+-- Shift-click on the map with the traffic overlay on: open the building or chest under the
+-- cursor instead of selecting what the overlay draws there
+data:extend { { type = "custom-input", name = "pp-map-shift-click", key_sequence = "SHIFT + mouse-button-1", consuming = "none" } }
 data:extend {
   { type = "custom-input", name = "pp-wheel-in", key_sequence = "mouse-wheel-up", consuming = "none" },
   { type = "custom-input", name = "pp-wheel-out", key_sequence = "mouse-wheel-down", consuming = "none" },
