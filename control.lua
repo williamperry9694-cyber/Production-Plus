@@ -951,7 +951,7 @@ function KIND.chips(st, view, rows, hidden)
   if view.chip_sig == sig then return end
   view.chip_sig = sig
   fl.clear()
-  if none then return end
+  if none then KIND.zoom_help(fl) return end
   for _, r in ipairs(rows) do
     local off = hidden[r.key] == true
     local c = fl.add { type = "flow", direction = "vertical" }
@@ -967,6 +967,7 @@ function KIND.chips(st, view, rows, hidden)
     sw.style.bar_width = 3
     sw.style.color = LINE_COLORS[KIND.color_slot(st, r.key)]
   end
+  KIND.zoom_help(fl)
 end
 
 function KIND.gmr(g) return g.labels and (M_RIGHT + 48) or M_RIGHT end
@@ -1153,6 +1154,8 @@ local function destroy_graph_objects(g)
     for _, o in ipairs(mk) do if o.valid then o.destroy() end end
   end
   for _, o in pairs(g.gaps or {}) do if o.valid then o.destroy() end end
+  if g.xh then KIND.xh_objs_kill(g.xh) end
+  KIND.pins_kill(g)
   g.statics, g.segs, g.vals, g.icons, g.marks, g.mark_t, g.gaps = {}, {}, {}, {}, {}, nil, {}
 end
 
@@ -1191,9 +1194,13 @@ local function seg_style(g, si)
   local base = (d0 and d0.color) or LINE_COLORS[si]
   local k = math.min(2.5, 1 + ((g.zoom or 1) - 1) * 0.5)   -- zoomed in: thicker lines (up to 2.5x from 4x on)
   if d0 and d0.pl then return base, (d0.thick and 2.5 or (d0.own and 1 or 1.5)) * k end   -- totals: not tied to row hover
-  local hk = g.hover
-  if not hk then return base, k end
+  local hk = g.hover   -- hovered (row or crosshair), else the lines clicked on the graph
   local desc = g.descs[si]
+  if not hk then
+    if not (g.sel and next(g.sel)) then return base, k end
+    if desc and g.sel[desc.key] then return base, 2.5 * k end
+    return { r = base.r * 0.3, g = base.g * 0.3, b = base.b * 0.3 }, k
+  end
   if desc and desc.key == hk then return base, 2.5 * k end
   return { r = base.r * 0.3, g = base.g * 0.3, b = base.b * 0.3 }, k
 end
@@ -1283,6 +1290,367 @@ local function layout_icons(g, o, qh)
   end
 end
 
+
+-- The crosshair (like the game's production graph): a line down where the mouse is (its
+-- column), a line from the axis to the nearest line's point at the mouse's height (its cell),
+-- a dot there and the cell's tooltip with that line's value and how long ago.
+KIND.XCOL = 6   -- px per hover column
+KIND.XH_EASE = 0.45   -- share of the way the dot slides toward the mouse's column each tick
+KIND.XH_COLOR = { r = 0.85, g = 0.85, b = 0.82, a = 0.6 }
+-- The line the dot rides is highlighted (the others dimmed) like a hovered row's; leaving puts
+-- back whatever was highlighted before.
+function KIND.xh_restyle(g, key)
+  if g.hover == key then return end
+  g.hover = key
+  KIND.restyle(g)
+end
+function KIND.restyle(g)
+  for si, segs in pairs(g.segs or {}) do
+    local color, width = seg_style(g, si)
+    local d0 = g.descs[si]
+    if not (d0 and d0.pl) then
+      for _, obj in pairs(segs) do
+        if obj.valid then obj.color = color; obj.width = width end
+      end
+      local ic = g.icons and g.icons[si]
+      if ic and ic.objs.lead.valid then ic.objs.lead.color = color end
+    end
+  end
+end
+-- Lines clicked on the graph: they stay highlighted (the others dimmed) after the mouse leaves,
+-- each with a dot pinned where it was clicked (it scrolls away with time).
+function KIND.set_sel(g, sel)
+  local parts = {}
+  for k in pairs(sel or {}) do parts[#parts + 1] = k end
+  table.sort(parts)
+  local sig = table.concat(parts, ",")
+  g.pins = sel   -- the same table as st.gsel's: pins drawn by place_statics
+  if (g.sel_sig or "") == sig then return end
+  g.sel_sig = sig
+  g.sel = next(parts) and sel or nil
+  KIND.restyle(g)
+end
+function KIND.gsel(st, panel, kind)
+  local k = (kind or st.kind or "items") .. "|" .. tostring(panel)
+  -- kept on the player's real state (the network window's pseudo-state reads through to it)
+  local mt = getmetatable(st)
+  local base = (mt and type(mt.__index) == "table") and mt.__index or st
+  local gs = base.gsel
+  if not gs then gs = {}; base.gsel = gs end
+  local t = gs[k]
+  if not t then t = {}; gs[k] = t end
+  return t
+end
+-- Click on a graph: select the crosshair's line, like clicking its item in the column (several
+-- at once; again to let go), but every line stays on the graph. Its slot under the graph lights.
+function KIND.graph_select(st, g, key, q)
+  if not (g.panel and key) then return false end
+  local sel = KIND.gsel(st, g.panel, g.skind)
+  local fs = KIND.fitsel(st, g.panel)
+  if sel[key] then
+    sel[key], fs[key] = nil, nil
+  else
+    local n = 0
+    for _ in pairs(sel) do n = n + 1 end
+    if n >= KIND.MAX_PICKS then return true end
+    sel[key], fs[key] = { q = q }, true
+  end
+  return true
+end
+-- Right-click on a graph: let go of every line clicked on it.
+function KIND.graph_unselect(st, g)
+  if not g.panel then return false end
+  local sel, fs = KIND.gsel(st, g.panel, g.skind), KIND.fitsel(st, g.panel)
+  for k in pairs(sel) do sel[k], fs[k] = nil, nil end
+  return true
+end
+-- Where pinned dots stop scrolling left (share of the plot from its left edge): + / − over the
+-- graph step it from one time mark on the axis to the next, kept per graph; the reset button puts it back.
+KIND.MARK, KIND.MARK_STEP = 0.1, 0.1   -- one step = one time mark on the axis (a tenth)
+function KIND.mark_move(st, zk, d)
+  st.gmark = st.gmark or {}
+  local m = (st.gmark[zk] or KIND.MARK) + d * KIND.MARK_STEP
+  m = math.max(0, math.min(0.9, math.floor(m / KIND.MARK_STEP + 0.5) * KIND.MARK_STEP))
+  st.gmark[zk] = (math.abs(m - KIND.MARK) > 1e-6) and m or nil
+  for _, g in pairs(KIND.all_graphs(st)) do if g.xkey == zk then g.mark = st.gmark[zk] end end
+end
+function KIND.pins_kill(g)
+  for _, po in pairs(g.pin_objs or {}) do
+    for _, o in pairs(po) do if o.valid then o.destroy() end end
+  end
+  g.pin_objs = nil
+  if g.mark_obj and g.mark_obj.valid then g.mark_obj.destroy() end
+  g.mark_obj = nil
+end
+KIND.PIN_LINE = { r = 0.85, g = 0.85, b = 0.82, a = 0.25 }
+function KIND.pins_place(g, o, vl, at, nq, pi, tq)
+  local objs = g.pin_objs or {}
+  g.pin_objs = objs
+  local x0, x1 = gml(g), g.w - KIND.gmr(g)
+  local y0, y1 = M_TOP, gh(g) - gmb(g)
+  local seen = {}
+  -- the mouse over the graph: every pin follows the crosshair's line down (each on its own
+  -- line); when it leaves they keep that moment, scroll left and stop at the mark
+  local h = g.xh
+  local fx = h and not h.hidden and h.sx and h.vl and h.vl.valid and h.sx or nil
+  for si, desc in ipairs(g.descs) do
+    local pin = desc.key and g.pins and g.pins[desc.key]
+    if fx and pin and type(pin) ~= "table" then pin = { }; g.pins[desc.key] = pin end
+    if fx and pin then pin.q = g.base + ((vl - o.x) / PX + fx - x0) / gdx(g) end
+    local q = type(pin) == "table" and pin.q
+    if q then
+      -- graph pixel of point q: world_x(q) back through the camera's left edge
+      local x = fx or (o.x + (x0 + (q - g.base) * gdx(g)) * PX - vl) / PX
+      -- it doesn't scroll past the mark (10% from the left unless moved): it stops there and
+      -- rides the line
+      local xmin = x0 + (x1 - x0) * (g.mark or KIND.MARK)
+      if x < xmin then
+        x = xmin
+        q = g.base + ((vl - o.x) / PX + x - x0) / gdx(g)
+        pin.q = q
+      end
+      local qa = math.floor(q)
+      local vals = g.vals[si]
+      local va, vb = vals and vals[qa], vals and vals[qa + 1]
+      local v = (va and vb) and (va + (vb - va) * (q - qa)) or va or vb
+      if x <= x1 and v then
+        seen[desc.key] = true
+        local po = objs[desc.key]
+        local lc = desc.color or LINE_COLORS[si]
+        if not (po and po.dot and po.dot.valid) then
+          if po then for _, ob in pairs(po) do if ob.valid then ob.destroy() end end end
+          local surface, players, P = graph_surface(), { pi }, { 0, 0 }
+          po = {
+            vl = rendering.draw_line { color = KIND.PIN_LINE, width = 1, from = P, to = P, surface = surface, players = players, dash_length = 2 * PX, gap_length = 2 * PX },
+            dot = rendering.draw_circle { color = lc, radius = 4 * PX, filled = true, target = P, surface = surface, players = players },
+            ring = rendering.draw_circle { color = { r = 1, g = 1, b = 1, a = 0.9 }, radius = 5 * PX, width = 1, filled = false, target = P, surface = surface, players = players },
+            txt = rendering.draw_text { text = "", color = lc, target = P, alignment = "left", vertical_alignment = "bottom", scale = 0.7, surface = surface, players = players },
+          }
+          objs[desc.key] = po
+        end
+        local y = ypx(g, v)
+        local rv = v
+        if desc.own and g.own_k and g.own_k ~= 0 then rv = (v - (g.own_off or 0)) / g.own_k end
+        if desc.neg then rv = -rv end
+        po.vl.from, po.vl.to = at({ x, y0 }), at({ x, y1 })
+        po.vl.visible = not fx   -- following: the crosshair's own line is there
+        po.dot.target, po.ring.target = at({ x, y }), at({ x, y })
+        po.dot.color = lc
+        local secs = math.max(0, (nq - q) * (tq or 1)) / 60
+        local ago = secs < 59.5 and string.format("%ds", math.floor(secs + 0.5))
+          or secs < 3600 and string.format("%.1fm", secs / 60) or string.format("%.1fh", secs / 3600)
+        local right = x > x1 - 70
+        po.txt.alignment = right and "right" or "left"
+        po.txt.target = at({ x + (right and -6 or 6), y - 4 })
+        po.txt.text = KIND.xh_value(g, rv) .. " · " .. ago
+      end
+    end
+  end
+  -- the mark itself, faint
+  local xm = x0 + (x1 - x0) * (g.mark or KIND.MARK)
+  if not (g.mark_obj and g.mark_obj.valid) then
+    g.mark_obj = rendering.draw_line { color = { r = 0.98, g = 0.78, b = 0.45, a = 0.35 }, width = 1, from = { 0, 0 }, to = { 0, 0 },
+      surface = graph_surface(), players = { pi }, dash_length = 4 * PX, gap_length = 3 * PX }
+  end
+  g.mark_obj.from, g.mark_obj.to = at({ xm, y0 }), at({ xm, y1 })
+  for k, po in pairs(objs) do
+    if not seen[k] then
+      for _, ob in pairs(po) do if ob.valid then ob.destroy() end end
+      objs[k] = nil
+    end
+  end
+end
+function KIND.xh_light(g, h, key)
+  if not h.lit then h.lit, h.was = true, g.hover or false end
+  KIND.xh_restyle(g, key)
+end
+function KIND.xh_unlight(g, h)
+  if not h.lit then return end
+  h.lit = nil
+  KIND.xh_restyle(g, h.was or nil)
+  h.was = nil
+end
+function KIND.xh_objs_kill(h)
+  for _, k in ipairs({ "vl", "hl", "dot" }) do
+    local o = h[k]
+    if o and o.valid then o.destroy() end
+    h[k] = nil
+  end
+end
+function KIND.xh_kill(g)
+  if g and g.xh then KIND.xh_unlight(g, g.xh); KIND.xh_objs_kill(g.xh); g.xh = nil end
+end
+-- Left a cell: hide it (moving to the next cell shows it again the same tick, no new objects).
+function KIND.xh_off(st, zk)
+  for _, g in pairs(KIND.all_graphs(st)) do
+    local h = g.xkey == zk and g.xh
+    if h then
+      h.hidden, h.off_tick = true, game.tick
+      h.fresh = true   -- next tick: still away, the highlight goes (moving to the next cell: no flicker)
+      for _, k in ipairs({ "vl", "hl", "dot" }) do local o = h[k]; if o and o.valid then o.visible = false end end
+    end
+  end
+end
+-- The column under the mouse becomes a stack of cells; the one split before goes back.
+function KIND.xh_split(st, el)
+  local sp = st.gsplit
+  st.gsplit = nil
+  if sp and sp.el and sp.el.valid then
+    local pf, idx = sp.el.parent, sp.el.get_index_in_parent()
+    sp.el.destroy()
+    if pf and pf.valid then
+      local b = pf.add { type = "empty-widget", raise_hover_events = true, index = idx,
+        tags = { pp = "gcol", zk = sp.zk, c = sp.c, w = sp.w, h = sp.h } }
+      b.style.width = sp.w
+      b.style.height = sp.h
+    end
+  end
+  local fl = el.parent
+  if not (fl and fl.valid) then return end
+  local t = el.tags
+  local idx = el.get_index_in_parent()
+  el.destroy()
+  local v = fl.add { type = "flow", direction = "vertical", index = idx }
+  v.style.vertical_spacing = 0
+  local n = KIND.BANDS
+  local rh = math.floor(t.h / n)
+  for i = 1, n do
+    local b = v.add { type = "empty-widget", raise_hover_events = true, tags = { pp = "gband", zk = t.zk, i = i, n = n, c = t.c } }
+    b.style.width = t.w
+    b.style.height = (i == n) and (t.h - rh * (n - 1)) or rh
+  end
+  st.gsplit = { el = v, zk = t.zk, c = t.c, w = t.w, h = t.h }
+end
+function KIND.xh_set(player, st, zk, c, row, cell)
+  local g
+  for _, x in pairs(KIND.all_graphs(st)) do
+    if x.xkey == zk and x.cam and x.cam.valid then g = x elseif x.xh then KIND.xh_kill(x) end
+  end
+  if not (g and player) then return end
+  local h = g.xh or {}
+  -- back after a while away: start at the mouse, no slide from where it was
+  if h.hidden and game.tick - (h.off_tick or 0) > 1 then h.sx, h.sy = nil, nil end
+  h.c, h.row, h.cell, h.pi, h.kind, h.tq, h.tkey, h.hidden = c, row, cell, player.index, st.kind, tps(st) * GROUP, nil, nil
+  for _, k in ipairs({ "vl", "hl", "dot" }) do local o = h[k]; if o and o.valid then o.visible = true end end
+  h.fresh = true   -- placed on the next tick, not the next scroll step
+  g.xh = h   -- drawn by place_statics (every couple of ticks)
+end
+function KIND.xh_name(sprite)
+  local t, n = sprite:match("^([%w%-]+)/(.+)$")
+  if not t then return nil end
+  local ok, r = pcall(function()
+    local p = prototypes[t:gsub("%-", "_")]
+    p = p and p[n]
+    return p and p.localised_name
+  end)
+  return ok and r or nil
+end
+function KIND.xh_value(g, v)
+  if g.unit == "W" then return fmt_power(v) end
+  if g.unit == "%" then return string.format("%.0f%%", v) end
+  return short(v) .. (g.rate and "/m" or "")
+end
+function KIND.xh_ago(ticks)
+  local s = ticks / 60
+  if s < 59.5 then return { "production-plus.xh-ago-s", string.format("%d", math.floor(s + 0.5)) } end
+  if s < 3600 then return { "production-plus.xh-ago-m", string.format("%.1f", s / 60) } end
+  return { "production-plus.xh-ago-h", string.format("%.1f", s / 3600) }
+end
+function KIND.xh_place(g, o, vl, at, nq)
+  local h = g.xh
+  h.fresh = nil
+  if h.hidden then KIND.xh_unlight(g, h) return end
+  local x0, x1 = gml(g), g.w - KIND.gmr(g)
+  local y0, y1 = M_TOP, gh(g) - gmb(g)
+  local px = (h.c - 0.5) * KIND.XCOL
+  if not (px >= x0 and px <= x1 and g.ymax and g.base) then
+    KIND.xh_unlight(g, h)
+    KIND.xh_objs_kill(h)
+    h.sx, h.sy = nil, nil
+    if h.cell and h.cell.valid and h.tkey then h.cell.tooltip = ""; h.tkey = nil end
+    return
+  end
+  -- a line's value at a graph pixel (between its points)
+  local qofs = (vl - o.x) / PX - x0
+  local function val(si, x)
+    local q = g.base + (qofs + x) / gdx(g)
+    local qa = math.floor(q)
+    local fr = q - qa
+    local vals = g.vals[si]
+    local va, vb = vals and vals[qa], vals and vals[qa + 1]
+    return (va and vb) and (va + (vb - va) * fr) or va or vb, q
+  end
+  -- which line: nearest the mouse's height at the mouse's column (a picked slot: that one)
+  local ty = h.row and h.row * gh(g)
+  local a = g.afit
+  local pick = (type(a) == "string" or type(a) == "number") and a or nil
+  local best, bv, bsi, q
+  for si, desc in ipairs(g.descs) do
+    local v, qq = val(si, px)
+    q = qq
+    if v then
+      local y = ypx(g, v)
+      local d = (pick and desc.key == pick) and -1e18 or (ty and math.abs(y - ty) or y)
+      if not best or d < best then best, bv, bsi = d, v, si end
+    end
+  end
+  if not best then
+    KIND.xh_unlight(g, h)
+    KIND.xh_objs_kill(h)
+    h.sx, h.sy = nil, nil
+    return
+  end
+  -- the dot slides: x eases toward the mouse's column and rides the line; switching lines,
+  -- its height eases over too
+  local sx = h.sx or px
+  sx = sx + (px - sx) * KIND.XH_EASE
+  if math.abs(px - sx) < 0.3 then sx = px end
+  local lv = val(bsi, sx) or bv
+  local ly = ypx(g, lv)
+  local sy = h.sy or ly
+  if h.lsi ~= bsi or h.ysl then
+    sy = sy + (ly - sy) * KIND.XH_EASE
+    h.ysl = math.abs(ly - sy) >= 0.3 or nil
+    if not h.ysl then sy = ly end
+  else
+    sy = ly
+  end
+  h.sx, h.sy, h.lsi, h.q = sx, sy, bsi, q
+  if sx ~= px or h.ysl then h.fresh = true end   -- keep sliding next tick
+  local desc = g.descs[bsi]
+  if desc.key then KIND.xh_light(g, h, desc.key) end
+  local surface, players = graph_surface(), { h.pi }
+  local P = { 0, 0 }
+  local lc = desc.color or LINE_COLORS[bsi]
+  if not (h.vl and h.vl.valid) then
+    h.vl = rendering.draw_line { color = KIND.XH_COLOR, width = 1, from = P, to = P, surface = surface, players = players }
+  end
+  if not (h.hl and h.hl.valid) then
+    h.hl = rendering.draw_line { color = KIND.XH_COLOR, width = 1, from = P, to = P, surface = surface, players = players }
+  end
+  if not (h.dot and h.dot.valid) then
+    h.dot = rendering.draw_circle { color = lc, radius = 4 * PX, filled = true, target = P, surface = surface, players = players }
+  end
+  h.vl.from, h.vl.to = at({ sx, y0 }), at({ sx, y1 })
+  h.hl.from, h.hl.to = at({ x0, sy }), at({ sx, sy })
+  h.dot.target = at({ sx, sy })
+  h.dot.color = lc
+  local cell = h.cell
+  if cell and cell.valid then
+    local key = bsi .. ":" .. math.floor(q * 2)
+    if h.tkey ~= key then
+      h.tkey = key
+      local v = bv
+      if desc.own and g.own_k and g.own_k ~= 0 then v = (v - (g.own_off or 0)) / g.own_k end
+      if desc.neg then v = -v end
+      local spr = icon_sprite({ kind = h.kind }, desc)
+      local name = desc.label or KIND.xh_name(spr) or ""
+      cell.tooltip = { "", "[img=" .. spr .. "] ", name, "   [font=default-semibold]", KIND.xh_value(g, v), "[/font]   ",
+        KIND.xh_ago(math.max(0, (nq - q) * (h.tq or 1))) }
+    end
+  end
+end
+
 local function place_statics(g, o, now_q)
   local vl = world_x(g, o, now_q) - (g.w - KIND.gmr(g)) * PX
   -- scroll in whole graph pixels: a camera at a fraction of a pixel makes the grid,
@@ -1314,6 +1682,9 @@ local function place_statics(g, o, now_q)
   if g.cam and g.cam.valid then
     g.cam.position = { vl + g.w * PX / 2, o.y + gh(g) * PX / 2 }
   end
+  if g.xh then KIND.xh_place(g, o, vl, at, now_q) end
+  if g.pins and next(g.pins) and g.base and g.ymax and g.pin_pi then KIND.pins_place(g, o, vl, at, now_q, g.pin_pi, g.pin_tq)
+  elseif g.pin_objs then KIND.pins_kill(g) end
   if g.fit and g.fit.valid then
     g.fit.left_top = { vl + PX, o.y + PX }
     g.fit.right_bottom = { vl + (g.w - 1) * PX, o.y + (gh(g) - 1) * PX }
@@ -1488,6 +1859,12 @@ local function full_draw(player, st, slot, g, n)
         local hgt = c2 * s2
         local mid = (mn + mx) / 2
         local base = math.floor((mid - hgt / 2) / s2 + 0.5) * s2
+        -- zoomed with the wheel: the value that was under the cursor stays where the cursor is
+        local an = g.anchor
+        if an and an.v then
+          local q = s2 / 4   -- a quarter grid step: close to the cursor, labels still round
+          base = math.floor((an.v - an.f * hgt) / q + 0.5) * q
+        end
         local ymin = base + (g.pan or 0) * s2
         -- ↑ / ↓ stop at the edges of the full graph (extra presses don't pile up)
         local top = math.max(g.yfull or g.ymax, mx)
@@ -1758,7 +2135,7 @@ local function graph_tick(player, st, force)
         local ticks_per_point = tps(st) * GROUP
         g.pan_every = math.max(2, math.min(120, math.floor(ticks_per_point / gdx(g))))
       end
-      if force or (game.tick + slot) % g.pan_every == 0 then
+      if force or (game.tick + slot) % g.pan_every == 0 or (g.xh and g.xh.fresh) then
         nq = nq or now_q(st)
         place_statics(g, graph_origin(player.index, slot), nq)
       end
@@ -1935,53 +2312,90 @@ function KIND.zkey(st, panel, slot, header)
 end
 function KIND.zcap(z) return (z == math.floor(z) and string.format("%d×", z) or string.format("%.1f×", z)) end
 function KIND.zoom_buttons(parent, st, zk, side, short)
+  -- zoom is the mouse wheel (and keys); the button lets go of the lines selected on the graph
   st.gzoom = st.gzoom or {}
   local z = st.gzoom[zk] or 1
   local fl = parent.add { type = "flow", direction = side and "vertical" or "horizontal" }
-  if side then fl.style.vertical_spacing = 2 else fl.style.horizontal_spacing = 2 end
   if not side then fl.style.vertical_align = "center" end
   if side then fl.style.horizontal_align = "center"; fl.style.width = 26; fl.style.top_padding = 4 end
   local sz = side and 24 or 28
-  local function btn(cap, d)
-    local b = fl.add { type = "button", caption = cap, style = side and "mini_button" or "tool_button",
-      tags = { pp = "gzoom", zk = zk, d = d }, tooltip = { d > 0 and "production-plus.gz-in" or "production-plus.gz-out" } }
-    b.style.width, b.style.height = sz, sz
-    b.style.padding = 0
-    b.style.font = "default-bold"
-  end
-  -- beside a graph: ↑ + 2× − ↓; in a header: − 2× + ↑ ↓ (the arrows only while zoomed in)
-  st.gz_pan = st.gz_pan or {}
-  local pans = {}
-  local function pbtn(cap, d)
-    if short then return end   -- a short graph: no room for the arrows beside it
-    local b = fl.add { type = "button", caption = cap, style = side and "mini_button" or "tool_button",
-      tags = { pp = "gpan", zk = zk, d = d }, tooltip = { d > 0 and "production-plus.gp-up" or "production-plus.gp-down" } }
-    b.style.width, b.style.height = sz, sz
-    b.style.padding = 0
-    b.style.font = "default-bold"
-    b.visible = z > 1
-    pans[#pans + 1] = b
-  end
-  if not side then pbtn("↑", 1); pbtn("↓", -1) end
-  btn(side and "+" or "−", side and 1 or -1)
-  local l = fl.add { type = "label", caption = KIND.zcap(z), tooltip = { "production-plus.gz-level" } }
-  l.style.font = "default-small"
-  l.style.font_color = z > 1 and { 1, 0.85, 0.4 } or CLR.LABEL
-  if not side then l.style.width = 40; l.style.horizontal_align = "center" end
-  btn(side and "−" or "+", side and -1 or 1)
-  -- reset: back to 1× (or the fitted view), no pan
   local rs = fl.add { type = "sprite-button", style = side and "mini_button" or "tool_button",
     sprite = helpers.is_valid_sprite_path("utility/reset") and "utility/reset" or "utility/refresh",
     tags = { pp = "gzreset", zk = zk }, tooltip = { "production-plus.gz-reset" } }
   rs.style.width, rs.style.height = sz, sz
   rs.style.padding = side and 2 or 4
-  rs.enabled = z > 1
+  rs.enabled = false   -- lit by refresh while lines are selected
   st.gz_rs = st.gz_rs or {}
   st.gz_rs[zk] = rs
-  if side then pbtn("↑", 1); pbtn("↓", -1) end
-  st.gz_pan[zk] = pans
-  st.gz_lbl = st.gz_lbl or {}
-  st.gz_lbl[zk] = l
+end
+
+-- The (i) after the line slots under a graph: how zoom and the slots work.
+function KIND.zoom_help(fl, key)
+  local ic = KIND.info_img()
+  if not ic then return end
+  local i = fl.add { type = "sprite", sprite = ic, tooltip = { "production-plus." .. (key or "gz-help") } }
+  i.style.size = 16
+  i.style.stretch_image_to_widget_size = true
+  i.style.left_margin = 4
+  i.style.top_margin = 4
+end
+
+-- Wheel over a graph: zoom in / out toward the cursor (Shift: move up / down). Returns true when a
+-- graph took it.
+KIND.BANDS = 10
+function KIND.graph_wheel(e, d, pan)
+  local player = game.get_player(e.player_index)
+  local st = player and get_state(e.player_index)
+  local zk = st and st.ghover
+  if not zk then return false end
+  local g
+  for _, x in pairs(KIND.all_graphs(st)) do if x.zkey == zk and x.cam and x.cam.valid then g = x end end
+  if not g then st.ghover = nil return false end
+  if pan then
+    KIND.pan_click(player, st, zk, d, false)
+  else
+    local z = st.gzoom and st.gzoom[zk] or 1
+    if d < 0 and z <= 1 then return true end
+    -- the value under the cursor, from the strip it's in (top strip = 1)
+    local anchor
+    local h = g.xh
+    local dot = h and not h.hidden and h.sy and h.dot and h.dot.valid and h.sy
+    if (dot or st.gbandf) and g.ymax then
+      local H = gh(g)
+      -- toward the crosshair's dot (the line under the cursor), else the cursor's height
+      local ypix = dot or st.gbandf * H
+      local y0, y1 = M_TOP, H - gmb(g)
+      local f = math.max(0, math.min(1, (y1 - ypix) / (y1 - y0)))
+      local lo = g.ymin or (g.signed and -g.ymax or 0)
+      anchor = { v = lo + f * (g.ymax - lo), f = f }
+    end
+    KIND.zoom_click(player, st, zk, d, false, anchor)
+    if (st.gzoom and st.gzoom[zk] or 1) <= 1 then KIND.zoom_click(player, st, zk, -1, true) end
+  end
+  if player.gui.screen[WINDOW] then graph_tick(player, st, true) end
+  return true
+end
+
+-- A click on a zoomed graph: the spot clicked (its strip) moves to the middle of the view.
+function KIND.graph_centre(player, st, zk, band)
+  local z = st.gzoom and st.gzoom[zk] or 1
+  if z <= 1 then return end
+  local g
+  for _, x in pairs(KIND.all_graphs(st)) do if x.zkey == zk and x.cam and x.cam.valid then g = x end end
+  if not (g and g.ymax) then return end
+  local H = gh(g)
+  local ypix = band * H   -- band: 0..1 from the top
+  local y0, y1 = M_TOP, H - gmb(g)
+  local f = math.max(0, math.min(1, (y1 - ypix) / (y1 - y0)))
+  local lo = g.ymin or (g.signed and -g.ymax or 0)
+  local anchor = { v = lo + f * (g.ymax - lo), f = 0.5 }
+  st.ganchor = st.ganchor or {}
+  st.ganchor[zk] = anchor
+  if st.gpan then st.gpan[zk] = nil end
+  for _, x in pairs(KIND.all_graphs(st)) do
+    if x.zkey == zk then x.anchor, x.pan, x.dirty = anchor, nil, true end
+  end
+  if player.gui.screen[WINDOW] then graph_tick(player, st, true) end
 end
 
 -- The window's graphs plus the electric network window's.
@@ -2021,7 +2435,10 @@ function KIND.pan_click(player, st, zk, d, shift)
 end
 
 -- + / − clicked: step the zoom (Shift: all the way), redraw every graph with that key.
-function KIND.zoom_click(player, st, zk, d, shift)
+function KIND.zoom_click(player, st, zk, d, shift, anchor)
+  st.ganchor = st.ganchor or {}
+  st.ganchor[zk] = anchor
+  for _, g in pairs(KIND.all_graphs(st)) do if g.zkey == zk then g.anchor = anchor end end
   st.gzoom = st.gzoom or {}
   local cur = st.gzoom[zk] or 1
   local i = 1
@@ -2035,8 +2452,6 @@ function KIND.zoom_click(player, st, zk, d, shift)
     if g.zkey == zk then g.zoom, g.dirty = z, true; if z == 1 then g.pan = nil end end
   end
   for _, b in ipairs(st.gz_pan and st.gz_pan[zk] or {}) do if b.valid then b.visible = z > 1 end end
-  local rs = st.gz_rs and st.gz_rs[zk]
-  if rs and rs.valid then rs.enabled = z > 1 end
   KIND.zlabel(st, zk)
 end
 
@@ -2055,6 +2470,7 @@ local function add_camera(parent, player, st, slot, panel, width, height, mb, he
   local o = graph_origin(player.index, slot)
   local old = st.graphs[slot]
   if old and old.fit and old.fit.valid then old.fit.destroy() end
+  if old then KIND.xh_kill(old); KIND.pins_kill(old) end
   local cam = parent.add {
     type = "camera", name = "pp_cam_" .. slot,
     position = { o.x + width * PX / 2, o.y + height * PX / 2 },
@@ -2063,13 +2479,34 @@ local function add_camera(parent, player, st, slot, panel, width, height, mb, he
   }
   cam.style.width = width
   cam.style.height = height
-  if zk then
+  -- every graph gets the crosshair (and pins); only zoomable ones zoom
+  local xk = zk or ("x|" .. tostring(st.view) .. "|" .. panel .. "|" .. tostring(slot) .. (header and "|h" or ""))
+  if xk then
+    local zk = xk
     pcall(function() cam.raise_hover_events = true end)
     cam.tags = { pp = "gcam", zk = zk }
+    -- invisible columns over the graph: the game only says the mouse is over an element, not
+    -- where. A column says the time; the one under the mouse splits into KIND.BANDS cells,
+    -- which say the height too (crosshair, wheel zoom toward the cursor, click to centre).
+    pcall(function()
+      local fl = cam.add { type = "flow", direction = "horizontal" }
+      fl.style.horizontal_spacing = 0
+      local cw = KIND.XCOL
+      local n = math.max(1, math.floor(width / cw))
+      for c = 1, n do
+        local w = (c == n) and (width - cw * (n - 1)) or cw
+        local b = fl.add { type = "empty-widget", raise_hover_events = true, tags = { pp = "gcol", zk = zk, c = c, w = w, h = height } }
+        b.style.width = w
+        b.style.height = height
+      end
+    end)
   end
   st.graphs[slot] = { cam = cam, w = width, panel = panel, signed = (panel == "net"), descs = {}, dirty = true,
     statics = {}, segs = {}, vals = {}, h = (height ~= GRAPH_H) and height or nil, mb = mb,
-    zkey = zk or nil, zoom = zk and st.gzoom and st.gzoom[zk] or nil, pan = zk and st.gpan and st.gpan[zk] or nil }
+    zkey = zk or nil, zoom = zk and st.gzoom and st.gzoom[zk] or nil, pan = zk and st.gpan and st.gpan[zk] or nil,
+    anchor = zk and st.ganchor and st.ganchor[zk] or nil, mark = st.gmark and st.gmark[xk] or nil, xkey = xk,
+    pin_pi = player.index, pin_tq = tps(st) * GROUP, skind = st.kind }
+  KIND.set_sel(st.graphs[slot], KIND.gsel(st, panel))
   if zk and not header then KIND.zoom_buttons(parent, st, zk, true, height < 132) end
   if st.settings_open then add_fit(player, st.graphs[slot]) end
   return cam
@@ -2931,6 +3368,8 @@ local function refresh(player, mode)
       local hl = {}
       for _, k in ipairs(pstate.picks or {}) do hl[k] = true end   -- highlight = on the graph by choice
       if view.kind == "row" then hl = {}; if st.tpick then hl[st.tpick] = true end end
+      local gsk = KIND.gsel(st, view.panel)
+      if view.kind ~= "row" then for k in pairs(gsk) do hl[k] = true end end
       view.hl = hl
       local g = graphed(pstate, list)
       view.colors = {}
@@ -2965,6 +3404,10 @@ local function refresh(player, mode)
           end
         end
         if (gr.afit_sig or "") ~= (sig or "") then KIND.set_fit(st, gr, fit, sig) end
+        KIND.set_sel(gr, gsk)
+        local rs = gr.zkey and st.gz_rs and st.gz_rs[gr.zkey]
+        if rs and rs.valid then rs.enabled = gr.sel ~= nil end
+        gr.pin_pi, gr.pin_tq = player.index, tps(st) * GROUP
       end
       KIND.chips(st, view, g, hidden)
       if view.kind == "row" then KIND.t_details(player, st, view, by_key) end
@@ -3846,7 +4289,7 @@ local function show_net_on_map(player, st, key)
     local res = player.display_resolution
     local w, h = (n.x2 - n.x1) + 40, (n.y2 - n.y1) + 40
     local z = math.min(res.width / (32 * w), res.height / (32 * h))
-    player.zoom = math.max(0.05, math.min(1, z))
+    GB.ZL.zoom(player, math.max(0.05, math.min(1, z)))
   end)
   local color = { 1, 0.78, 0.35 }
   local lt, rb = { n.x1 - 3, n.y1 - 3 }, { n.x2 + 3, n.y2 + 3 }
@@ -6095,7 +6538,7 @@ function PW.nw_show(player, st, pos)
   pcall(function()
     local res = player.display_resolution
     local z = math.min(res.width / (32 * ((b.x2 - b.x1) + 40)), res.height / (32 * ((b.y2 - b.y1) + 40)))
-    player.zoom = math.max(0.05, math.min(1, z))
+    GB.ZL.zoom(player, math.max(0.05, math.min(1, z)))
   end)
   local color = { 1, 0.78, 0.35 }
   for k, p in ipairs(pos) do
@@ -7298,7 +7741,7 @@ function PT.focus(player, surface, x1, y1, x2, y2, pad)
     local res = player.display_resolution
     local w, h = (x2 - x1) + pad, (y2 - y1) + pad
     local z = math.min(res.width / (32 * w), res.height / (32 * h))
-    player.zoom = math.max(0.05, math.min(1, z))
+    GB.ZL.zoom(player, math.max(0.05, math.min(1, z)))
   end)
 end
 
@@ -8075,7 +8518,7 @@ function EV.show_base(player, st)
   local surface = game.surfaces[view.surface]
   if not (b and surface) then return end
   pcall(function() player.set_controller { type = defines.controllers.remote, position = { b.x, b.y }, surface = surface } end)
-  pcall(function() player.zoom = 0.5 end)
+  GB.ZL.zoom(player, 0.5)
   for _, mode in ipairs({ "game", "chart" }) do
     pcall(function()
       rendering.draw_rectangle { color = { 1, 0.4, 0.3 }, width = 4, filled = false,
@@ -8888,7 +9331,7 @@ function EV.vul_go(player, st, e, stay)
   if not stay then pcall(function()
     local res = player.display_resolution
     local z = math.min(res.width / ((box[3] - box[1]) * 32), res.height / ((box[4] - box[2]) * 32)) * 0.8
-    player.zoom = math.max(0.02, math.min(1, z))
+    GB.ZL.zoom(player, math.max(0.02, math.min(1, z)))
   end) end
   local u = ti.units[1]
   if u and not u.valid then u = nil end
@@ -9124,7 +9567,9 @@ function EV.click_tick(tick)
   end
 end
 
-script.on_event("pp-map-click", EV.map_click)
+script.on_event("pp-map-click", function(e)
+  EV.map_click(e)
+end)
 script.on_event("pp-map-shift-click", function(e)
   local player = game.get_player(e.player_index)
   local st = get_state(e.player_index)
@@ -9145,8 +9590,10 @@ function EV.wheel(e, dir)
   if not (view and view.vul and view.map and view.map.valid) then st.vul_mm_hover = nil return end
   EV.map_zoom(game.get_player(e.player_index), st, dir)
 end
-script.on_event("pp-wheel-in", function(e) EV.wheel(e, 1) end)
-script.on_event("pp-wheel-out", function(e) EV.wheel(e, -1) end)
+script.on_event("pp-wheel-in", function(e) if not KIND.graph_wheel(e, 1) then EV.wheel(e, 1) end end)
+script.on_event("pp-wheel-out", function(e) if not KIND.graph_wheel(e, -1) then EV.wheel(e, -1) end end)
+script.on_event("pp-wheel-pan-up", function(e) KIND.graph_wheel(e, 1, true) end)
+script.on_event("pp-wheel-pan-down", function(e) KIND.graph_wheel(e, -1, true) end)
 
 ---------------------------------------------------------------------------
 -- Group sessions (power producers/consumers, pollution sources, spawners):
@@ -12444,6 +12891,7 @@ function LG.chips(st, view)
     sw.style.bar_width = 3
     sw.style.color = LG.PALETTE[i] or LG.OTHER
   end
+  KIND.zoom_help(fl, "gz-help-lg")
 end
 
 -- History for a graph line (see read_buffer).
@@ -13346,7 +13794,7 @@ function LG.go_keep_zoom(player, x, y, sname)
   local z
   pcall(function() if player.controller_type == defines.controllers.remote then z = player.zoom end end)
   LG.go(player, x, y, sname)
-  if z then pcall(function() player.zoom = z end) end
+  if z then GB.ZL.zoom(player, z) end
 end
 
 function LG.go(player, x, y, sname)
@@ -14722,7 +15170,7 @@ function LG.tr_focus(player, surface, r)
     end
   end
   PT.focus(player, surface, x1, y1, x2, y2, 60)
-  pcall(function() player.zoom = math.min(player.zoom, LG.TR.ZOOM) end)
+  GB.ZL.zoom(player, math.min(player.zoom, LG.TR.ZOOM))
 end
 
 function LG.tr_pick(player, st, i, stay)
@@ -19050,6 +19498,7 @@ local function close_window(player)
   GB.clear_marks(st)
   if storage.lg_watch then storage.lg_watch[player.index] = nil end
   storage.open[player.index] = nil
+  GB.ZL.give(player, st)   -- the game zoom back
 end
 
 ---------------------------------------------------------------------------
@@ -19697,6 +20146,7 @@ function GR.close_now(index)
   st.views = {}
   st.power_view = nil
   storage.open[index] = nil
+  if player then GB.ZL.give(player, st) end   -- the game zoom back
 end
 
 function GR.close_step()
@@ -19960,7 +20410,10 @@ GR.on_click0 = function(e)
     KIND.pan_click(player, st, tags.zk, tags.d, e.shift)
     graph_tick(player, st, true)
   elseif action == "gzreset" then
-    KIND.zoom_click(player, st, tags.zk, -1, true)
+    -- let go of the lines selected on this graph
+    for _, g in pairs(KIND.all_graphs(st)) do if g.xkey == tags.zk then KIND.graph_unselect(st, g); g.mark = nil; KIND.set_sel(g, KIND.gsel(st, g.panel, g.skind)) end end
+    if st.gmark then st.gmark[tags.zk] = nil end
+    refresh(player, "sort")
     graph_tick(player, st, true)
   elseif action == "settings" then
     set_settings_open(player, st, not st.settings_open)
@@ -20122,6 +20575,7 @@ GR.on_click0 = function(e)
     -- fit the graph to this line (and any others clicked); click again to let it go
     local s = KIND.fitsel(st, tags.panel)
     s[tags.key] = (not s[tags.key]) or nil
+    if not s[tags.key] then KIND.gsel(st, tags.panel)[tags.key] = nil end
     refresh(player, "sort")
     graph_tick(player, st, true)
   elseif action == "pick" and e.shift then
@@ -20380,8 +20834,8 @@ function KIND.keys_init()
 for name, f in pairs({
   ["pp-graph-up"] = function(p, st, zk) KIND.pan_click(p, st, zk, 1, false) end,
   ["pp-graph-down"] = function(p, st, zk) KIND.pan_click(p, st, zk, -1, false) end,
-  ["pp-graph-zoom-in"] = function(p, st, zk) KIND.zoom_click(p, st, zk, 1, false) end,
-  ["pp-graph-zoom-out"] = function(p, st, zk) KIND.zoom_click(p, st, zk, -1, false) end,
+  ["pp-graph-zoom-in"] = function(p, st, zk) KIND.mark_move(st, zk, 1) end,
+  ["pp-graph-zoom-out"] = function(p, st, zk) KIND.mark_move(st, zk, -1) end,
 }) do
   script.on_event(name, function(e)
     local player = game.get_player(e.player_index)
@@ -20389,7 +20843,7 @@ for name, f in pairs({
     local zk = st and st.ghover
     if not zk then return end
     local live = false
-    for _, g in pairs(KIND.all_graphs(st)) do if g.zkey == zk and g.cam and g.cam.valid then live = true end end
+    for _, g in pairs(KIND.all_graphs(st)) do if (g.zkey == zk or g.xkey == zk) and g.cam and g.cam.valid then live = true end end
     if not live then st.ghover = nil return end
     f(player, st, zk)
     if player.gui.screen[WINDOW] then graph_tick(player, st, true) end
@@ -20401,6 +20855,21 @@ KIND.keys_init()
 script.on_event(defines.events.on_gui_hover, function(e)
   local el = e.element
   if el and el.valid and el.tags and el.tags.pp == "gcam" then get_state(e.player_index).ghover = el.tags.zk return end
+  if el and el.valid and el.tags and el.tags.pp == "gcol" then
+    local st = get_state(e.player_index)
+    st.ghover = el.tags.zk
+    local zk, c = el.tags.zk, el.tags.c
+    KIND.xh_split(st, el)
+    KIND.xh_set(game.get_player(e.player_index), st, zk, c, st.gxrow, nil)
+    return
+  end
+  if el and el.valid and el.tags and el.tags.pp == "gband" then
+    local st = get_state(e.player_index)
+    local f = (el.tags.i - 0.5) / (el.tags.n or KIND.BANDS)
+    st.ghover, st.gband, st.gbandf, st.gxrow = el.tags.zk, el.tags.i, f, f
+    KIND.xh_set(game.get_player(e.player_index), st, el.tags.zk, el.tags.c, f, el)
+    return
+  end
   if el and el.valid and el.tags and el.tags.pp == "vul_mm" then get_state(e.player_index).vul_mm_hover = true return end
   if not (el and el.valid and el.tags and el.tags.pp == "pick") then return end
   apply_hover(get_state(e.player_index), el.tags.key)
@@ -20408,9 +20877,14 @@ end)
 
 script.on_event(defines.events.on_gui_leave, function(e)
   local el = e.element
-  if el and el.valid and el.tags and el.tags.pp == "gcam" then
+  if el and el.valid and el.tags and (el.tags.pp == "gcam" or el.tags.pp == "gband") then
     local st = get_state(e.player_index)
-    if st.ghover == el.tags.zk then st.ghover = nil end
+    if el.tags.pp == "gband" then
+      if st.gband == el.tags.i then st.ghover, st.gband, st.gbandf = nil, nil, nil end
+      KIND.xh_off(st, el.tags.zk)
+    elseif st.ghover == el.tags.zk and not st.gband then
+      st.ghover = nil
+    end
     return
   end
   if el and el.valid and el.tags and el.tags.pp == "vul_mm" then get_state(e.player_index).vul_mm_hover = nil return end
@@ -20467,6 +20941,9 @@ function GB.watch_update()
   w.pollution = false
   for _, player in pairs(game.connected_players) do
     local st = storage.players and storage.players[player.index]
+    if st and st.zl and not (storage.open and storage.open[player.index] and player.gui.screen[WINDOW]) then
+      GB.ZL.give(player, st)   -- (the window closed some other way: give the zoom back)
+    end
     if st then
       if storage.open and storage.open[player.index] then
         if st.kind == "spoilage" or st.kind == "agriculture" then
@@ -20482,6 +20959,44 @@ function GB.watch_update()
     end
   end
 end
+-- Game zoom held while the Production Plus window is open (the mouse wheel zooms graphs, not the
+-- world behind the window). The limits are pinned per controller and given back when the window
+-- closes; not in the map while the traffic overlay holds its own map zoom limits.
+GB.ZL = {}
+function GB.ZL.hold(player, st)
+  local ct = player.controller_type
+  st.zl = st.zl or {}
+  local remote = ct == defines.controllers.remote
+  if remote and st.tr_map then
+    if st.zl[ct] then GB.ZL.give(player, st, ct) end
+    return
+  end
+  if st.zl[ct] then return end
+  local ok, lim = pcall(function() return player.zoom_limits end)
+  local z = player.zoom
+  if not (ok and z) then return end
+  st.zl[ct] = lim or {}
+  local fix = { zoom = z }
+  pcall(function() player.set_zoom_limits(ct, { closest = fix, furthest = fix, furthest_game_view = fix }) end)
+end
+function GB.ZL.give(player, st, ct)
+  if not st.zl then return end
+  for c, lim in pairs(st.zl) do
+    if not ct or c == ct then
+      pcall(function() player.set_zoom_limits(c, lim) end)
+      st.zl[c] = nil
+    end
+  end
+  if not next(st.zl) then st.zl = nil end
+end
+-- The mod itself setting the zoom (show on map): let go of the hold first; it comes back at the
+-- new zoom while the window stays open.
+function GB.ZL.zoom(player, z)
+  local st = storage.players and storage.players[player.index]
+  if st and st.zl then GB.ZL.give(player, st, player.controller_type) end
+  pcall(function() player.zoom = z end)
+end
+
 GB.rare_tick = -1
 function GB.rare()
   local t = game.tick
@@ -20603,6 +21118,7 @@ script.on_event(defines.events.on_tick, function(e)
       open[index] = nil
       if player then
         local st = get_state(index)
+        if player.valid then GB.ZL.give(player, st) end
         clear_graphs(st)
         st.views = {}
         st.pt_view = nil
@@ -20610,6 +21126,7 @@ script.on_event(defines.events.on_tick, function(e)
     else
       local st = get_state(index)
       TG.resize(player)
+      GB.ZL.hold(player, st)
       local perf = PERF[index]
       -- stagger players so they don't all refresh on the same tick
       local t = e.tick + index
@@ -20851,9 +21368,9 @@ end)
 -- changelog.txt at runtime, so the text lives in locale/en/whatsnew.cfg ([pp-new]).
 GB.WN = { NAME = "pp_whatsnew", W = 400,
   VERSIONS = {   -- newest first: the current version and the two before it
-    { v = "0.4.0", items = { "netwin", "spoilage", "agri", "pages", "items", "power", "graphs", "overlay", "ships", "perf" }, fixes = 9 },
-    { v = "0.3.5", items = { "beltwalk", "keep", "traces", "areas", "ui", "bots", "open" } },
-    { v = "0.3.3", items = { "pvd", "history" } },
+    { v = "0.4.3", items = { "eurika", "crosshair" } },
+    { v = "0.4.2", items = { "centre" } },
+    { v = "0.4.1", items = { "wheel" } },
   } }
 function GB.WN.current() return script.active_mods["production-plus"] or GB.WN.VERSIONS[1].v end
 function GB.WN.unseen(st) return st.wn_seen ~= GB.WN.current() end
@@ -20955,7 +21472,26 @@ on_click = function(e)
   local action = tags and tags.pp
   local player = game.get_player(e.player_index)
   local st = get_state(e.player_index)
-  if action == "wn_open" then
+  if action == "gband" then
+    local g
+    for _, x in pairs(KIND.all_graphs(st)) do if x.xkey == tags.zk and x.xh then g = x end end
+    local d = g and g.xh.lsi and g.descs[g.xh.lsi]
+    local done = false
+    if e.button == defines.mouse_button_type.right then
+      done = g and KIND.graph_unselect(st, g)
+    elseif d and d.key then
+      done = KIND.graph_select(st, g, d.key, g.xh.q)
+    end
+    if done then
+      -- this graph at once (others, like the network window's, aren't redone by refresh)
+      KIND.set_sel(g, KIND.gsel(st, g.panel, g.skind))
+      g.pin_pi, g.pin_tq, g.xh.fresh = player.index, g.xh.tq, true
+      if player.gui.screen[WINDOW] then refresh(player, "sort"); graph_tick(player, st, true) end
+    else
+      KIND.graph_centre(player, st, tags.zk, (tags.i - 0.5) / (tags.n or KIND.BANDS))
+    end
+    return
+  elseif action == "wn_open" then
     GB.WN.toggle(player, st)
     build_settings(player, st)   -- the button stops glowing
     return

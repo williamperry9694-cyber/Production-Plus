@@ -1,4 +1,25 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.3
+Date: 2026-12-09
+  Changes:
+    - Eurika! (Reiji_Kishigami: It took me a while to figure out how to get the graphs to behave like vanilla, i figured out that it was drawn in the graph itself. now you can do cool shhhhhtuf)
+    - Crosshair on the graphs, like the game's production graph: hover a graph and a line follows the mouse across time, another runs from the axis to the line nearest the mouse with a dot on it that slides along the line (that line is highlighted, the others dimmed), and the tooltip shows that line's item, value and how long ago. With a slot picked, it stays on that line.
+    - Click a graph to select the line the crosshair is on, like clicking its item in the column: a dot is pinned there with its value and age (while the mouse is over the graph, every pinned dot follows the crosshair's line, each on its own line; when the mouse leaves they keep that moment, scroll left with time and stop at a mark, 10% from the graph's left edge; keys + / − over the graph step the mark from one time mark on the axis to the next, which replaces their zoom: the mouse wheel zooms), its slot under the graph lights up (the zoom centres on it), its item is highlighted in the column, and the other lines stay dimmed while every line stays on the graph. Several lines can be selected; click a line again to let it go, right-click the graph to let go of all. (This replaces click-to-centre.)
+    - The crosshair, clicking to select and the pinned dots work on every graph: the Power tab, the electric network window, Enemies (evolution), the pollution and logistics graphs, not only the item graphs. Graphs that don't zoom still don't.
+    - Mouse wheel zooms toward the crosshair's dot (the line under the cursor) instead of the cursor's height.
+    - The reset button beside a graph now lets go of the lines selected on it (lit while any are); wheel down zooms back out to 1x.
+---------------------------------------------------------------------------------------------------
+Version: 0.4.2
+Date: 2026-12-09
+  Changes:
+    - Click a zoomed graph: the spot you clicked moves to the middle of the view (a bit like clicking the minimap).
+---------------------------------------------------------------------------------------------------
+Version: 0.4.1
+Date: 2026-12-09
+  Changes:
+    - Mouse wheel over a graph zooms in toward the point under the cursor, one step per notch (wheel down zooms back out to 1x); Shift + wheel moves a zoomed graph up and down. The keys + / − still zoom centred on the lines. The zoom and pan buttons are gone; only a reset button is left (lit while zoomed), and an (i) after the line slots under a graph explains zoom and the slots.
+    - While the Production Plus window is open the game view doesn't zoom (the mouse wheel is for the graphs); your zoom and its limits come back when the window closes. Not in the map while the traffic overlay keeps its own map zoom.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.0
 Date: 2026-12-09
   Features:

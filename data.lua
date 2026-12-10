@@ -153,3 +153,7 @@ data:extend {
   { type = "custom-input", name = "pp-graph-zoom-in", key_sequence = "EQUALS", alternative_key_sequence = "KP_PLUS", consuming = "none", order = "g3" },
   { type = "custom-input", name = "pp-graph-zoom-out", key_sequence = "MINUS", alternative_key_sequence = "KP_MINUS", consuming = "none", order = "g4" },
 }
+data:extend {
+  { type = "custom-input", name = "pp-wheel-pan-up", key_sequence = "SHIFT + mouse-wheel-up", consuming = "none", order = "g5" },
+  { type = "custom-input", name = "pp-wheel-pan-down", key_sequence = "SHIFT + mouse-wheel-down", consuming = "none", order = "g6" },
+}
