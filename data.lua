@@ -18,6 +18,18 @@ data:extend({
   sprite("pp-gear", "gear.png", 32),
 })
 
+-- Stall gauge (Agriculture > Nutrients): 51 frames of a half-circle gauge, needle left to right.
+do
+  local frames = {}
+  for i = 0, 50 do
+    frames[#frames + 1] = {
+      type = "sprite", name = "pp-gauge-" .. i, filename = "__production-plus__/graphics/stall-gauge.png",
+      width = 400, height = 216, x = (i % 8) * 400, y = math.floor(i / 8) * 216, flags = { "gui" },
+    }
+  end
+  data:extend(frames)
+end
+
 -- Belt walk tool (0.3.4): picked up from the traffic overlay's options. Click a belt to let
 -- provider traces walk its whole line, Shift-click two belts for the stretch between them,
 -- right-click to undo. Lives only in the cursor.
@@ -132,4 +144,12 @@ data:extend { { type = "custom-input", name = "pp-map-shift-click", key_sequence
 data:extend {
   { type = "custom-input", name = "pp-wheel-in", key_sequence = "mouse-wheel-up", consuming = "none" },
   { type = "custom-input", name = "pp-wheel-out", key_sequence = "mouse-wheel-down", consuming = "none" },
+}
+
+-- graph keys: act on the graph under the mouse while the Production Plus window is open
+data:extend {
+  { type = "custom-input", name = "pp-graph-up", key_sequence = "UP", consuming = "none", order = "g1" },
+  { type = "custom-input", name = "pp-graph-down", key_sequence = "DOWN", consuming = "none", order = "g2" },
+  { type = "custom-input", name = "pp-graph-zoom-in", key_sequence = "EQUALS", alternative_key_sequence = "KP_PLUS", consuming = "none", order = "g3" },
+  { type = "custom-input", name = "pp-graph-zoom-out", key_sequence = "MINUS", alternative_key_sequence = "KP_MINUS", consuming = "none", order = "g4" },
 }

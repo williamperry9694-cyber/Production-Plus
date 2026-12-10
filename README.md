@@ -11,6 +11,8 @@ Production Plus replaces the production window (same hotkey, same button) with a
 
 **[▶ Watch the 13-minute 0.3.0 demo (MP4)](media/demo.mp4)**
 
+**New in 0.4.0:** new **Spoilage** and **Agriculture** tabs for Gleba (where things rot and why, your farms with a live view, the nutrient loop); one-page **Pollution / Spores** and **Enemy** views with a safe / close / under-attack banner; a redone **Power** tab with storm planets and a radar weather forecast; Production Plus's own **electric network window** when you click a pole; a redone **Items and Fluids** Table view; **graph zoom** up to 128×, centred on the lines, with keys and a reset; overlay panel pages and a **UI Tweaks** window; a **What's New** window in Settings; and much lighter **background work** (scans slow down while nobody's looking, so no more stutters).
+
 **New in 0.3.5:** a **Belt walk tool** that marks everything feeding a belt; provider traces that go **through chests, balancers and undergrounds** and update the moment you change a belt; requester chests that **group by where they stand**, with a meter segment per chest and a **chest picker** in the details; an overlay that can **stay up after you close the map**; a **UI Tweaks** section to size the Production Plus window (85% to whatever fits your screen) and every overlay panel, with four loadouts; and robot **research bonuses** in the Logistics tab.
 
 **New in 0.3.3:** the Power tab's third graph is now **Production vs demand**, with brownouts shaded red and full history the moment it opens.
