@@ -145,6 +145,7 @@ data:extend {
   { type = "custom-input", name = "pp-wheel-in", key_sequence = "mouse-wheel-up", consuming = "none" },
   { type = "custom-input", name = "pp-wheel-out", key_sequence = "mouse-wheel-down", consuming = "none" },
   { type = "custom-input", name = "pp-trace-lock", key_sequence = "mouse-button-3", consuming = "none" },
+  { type = "custom-input", name = "pp-any-right-click", key_sequence = "mouse-button-2", consuming = "none" },
 }
 
 -- graph keys: act on the graph under the mouse while the Production Plus window is open

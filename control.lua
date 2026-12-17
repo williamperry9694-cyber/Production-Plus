@@ -10540,6 +10540,7 @@ function EV.click_tick(tick)
 end
 
 script.on_event("pp-map-click", function(e)
+  GR.om_any_click(e)
   EV.map_click(e)
 end)
 script.on_event("pp-map-shift-click", function(e)
@@ -10563,6 +10564,7 @@ function EV.wheel(e, dir)
   EV.map_zoom(game.get_player(e.player_index), st, dir)
 end
 script.on_event("pp-trace-lock", function(e) KIND.trace_lock(e) end)
+script.on_event("pp-any-right-click", function(e) GR.om_any_click(e) end)
 script.on_event("pp-wheel-in", function(e) if not KIND.graph_wheel(e, 1) then EV.wheel(e, 1) end end)
 script.on_event("pp-wheel-out", function(e) if not KIND.graph_wheel(e, -1) then EV.wheel(e, -1) end end)
 script.on_event("pp-wheel-pan-up", function(e) KIND.graph_wheel(e, 1, true) end)
@@ -11162,10 +11164,10 @@ function GR.ov_build(player)
   GR.ov_back(player)
 end
 
--- The overlay menu (0.4.6): the column beside the minimap, and the same buttons in a box in the
+-- The overlay menu: the column beside the minimap, and the same buttons in a bar in the
 -- Production Plus window. The active overlay's options (the wing) and its group list (EV.P)
--- make one panel: left of the column, or floating under the window's box while the window is
--- open (▾ / ▴ hides it there, the overlay stays on).
+-- make one panel: left of the column, or a drawer floating under the window's bar while the
+-- window is open (tucked away by a click elsewhere, the overlay stays on).
 GR.OM = { BTN = 28, PER = 4, TOP = 112, PAD_R = 14, GAP = 4 }
 -- Top-right corner of the options panel on screen (px), or nil when it shouldn't show.
 function GR.om_anchor(player)
@@ -11204,8 +11206,10 @@ function GR.ov_back(player)
   end
 end
 
--- The box in the window, under the planet list / Vanilla view / cog: 4 overlays a row, ▲ ▼ a
--- row at a time, ▾ / ▴ shows or hides the floating options panel.
+-- The bar in the window, under the planet list / Vanilla view / cog: the minimap column on its
+-- side (‹ page › and that page's overlays). The active overlay's tools drop down under it as a
+-- drawer; any click elsewhere tucks the drawer away (the overlay stays on), and clicking the lit
+-- button brings it back (clicked again with the drawer out, the overlay goes off).
 function GR.om_box_build(parent, player, st)
   local fl = parent.add { type = "flow", direction = "horizontal" }
   fl.style.vertical_align = "center"
@@ -11223,38 +11227,77 @@ function GR.om_box_fill(player, st)
   for i = #kids, 2, -1 do kids[i].destroy() end
   if GR.ov_hidden(player) then return end
   local O = GR.OM
-  local rows = math.ceil(#GR.OV.KINDS / O.PER)
-  st.om_row = math.max(1, math.min(rows, st.om_row or 1))
+  local per, pages = GR.ov_pages()
+  st.om_page = math.max(1, math.min(pages, st.om_page or 1))
+  local pg = fl.add { type = "flow", direction = "horizontal" }
+  pg.style.vertical_align = "center"
+  pg.style.horizontal_spacing = 0
+  for _, d in ipairs({ -1, 1 }) do
+    if d > 0 then
+      local l = pg.add { type = "label", caption = st.om_page .. "/" .. pages, tooltip = { "production-plus.om-page-tooltip" } }
+      l.style.font = "default-small"
+      l.style.width = 24
+      l.style.horizontal_align = "center"
+    end
+    local b = pg.add { type = "button", caption = d < 0 and "‹" or "›", tags = { pp = "om_page", d = d },
+      tooltip = { "production-plus.om-page-tooltip" } }
+    b.style.width, b.style.height = 16, O.BTN
+    b.style.padding, b.style.minimal_width, b.style.minimal_height = 0, 0, 0
+    b.enabled = (d < 0 and st.om_page > 1) or (d > 0 and st.om_page < pages)
+  end
   local ok, inset = pcall(fl.add, { type = "frame", style = "slot_button_deep_frame", direction = "horizontal" })
   if not ok then inset = fl.add { type = "frame", style = "inside_deep_frame", direction = "horizontal" } end
   inset.style.padding = 0
   inset.style.height = O.BTN
-  inset.style.width = O.PER * O.BTN
+  inset.style.width = per * O.BTN
   local row = inset.add { type = "flow", direction = "horizontal" }
   row.style.horizontal_spacing = 0
-  for i = (st.om_row - 1) * O.PER + 1, math.min(#GR.OV.KINDS, st.om_row * O.PER) do
-    GR.ov_button(row, player, st, GR.OV.KINDS[i], O.BTN)
+  for i = (st.om_page - 1) * per + 1, math.min(#GR.OV.KINDS, st.om_page * per) do
+    GR.ov_button(row, player, st, GR.OV.KINDS[i], O.BTN, true)
   end
-  local ar = fl.add { type = "flow", direction = "vertical" }
-  ar.style.vertical_spacing = 0
-  for _, d in ipairs({ -1, 1 }) do
-    local b = ar.add { type = "button", caption = d < 0 and "▲" or "▼", tags = { pp = "om_row", d = d },
-      tooltip = { "production-plus.om-row-tooltip" } }
-    b.style.width, b.style.height = 18, O.BTN / 2
-    b.style.padding, b.style.minimal_width, b.style.minimal_height = 0, 0, 0
-    b.style.font = "default-small"
-    b.enabled = (d < 0 and st.om_row > 1) or (d > 0 and st.om_row < rows)
+end
+-- the overlays that have tools (and so a drawer)
+GR.OM.TOOLS = { traffic = true, producers = true, consumers = true, radius = true, rods = true, heat = true }
+-- a click anywhere: tuck the window's drawer away unless it was on the drawer or the bar
+function GR.om_any_click(e)
+  local player = game.get_player(e.player_index)
+  if not player then return end
+  local st = get_state(player.index)
+  if st.om_hide or not (st.om_box and st.om_box.valid) then return end
+  local wing = player.gui.screen[GR.OV.WING_NAME]
+  if not (wing and wing.valid and wing.visible) then return end
+  -- (on the drawer or the bar: the GUI element under the cursor, else where the cursor is)
+  local el
+  pcall(function() el = e.element end)
+  if el and el.valid then
+    local p = el
+    while p do
+      if p == wing or p == st.om_box then return end
+      p = p.parent
+    end
+  else
+    local c
+    pcall(function() c = e.cursor_display_location end)
+    local x, y = GR.om_anchor(player)
+    if c and x then
+      local sc = player.display_scale or 1
+      local O = GR.OM
+      local per = GR.ov_pages()
+      local bar_w = (per * O.BTN + 60) * sc
+      local wl = wing.location
+      local ww = (x - (wl.x or wl[1]))
+      local cx, cy = c.x or c[1], c.y or c[2]
+      -- the bar: above the anchor; the drawer: under it
+      if cx >= x - math.max(bar_w, ww) - 4 * sc and cx <= x + 4 * sc and cy >= y - (O.BTN + 10) * sc and cy <= y + (O.BTN + 16) * sc then return end
+    end
   end
-  local hb = fl.add { type = "button", caption = st.om_hide and "▾" or "▴", tags = { pp = "om_hide" },
-    tooltip = { st.om_hide and "production-plus.om-show-tooltip" or "production-plus.om-hide-tooltip" } }
-  hb.style.width, hb.style.height = 18, O.BTN
-  hb.style.padding, hb.style.minimal_width = 0, 0
-  hb.enabled = GR.ov_active(st) ~= nil
+  st.om_hide = true
+  GR.om_place(player)
 end
 
 -- One overlay button. Greyed where it can't be used: Enemy bases on spore planets, Egg rafts
 -- elsewhere, Territories without demolishers, everything but Traffic outside the map.
-function GR.ov_button(parent, player, st, d, size)
+function GR.ov_button(parent, player, st, d, size, box)
   local surface = player.surface
   local rafts = GB.raft_world(surface)
   local active = GR.ov_active(st)
@@ -11264,10 +11307,10 @@ function GR.ov_button(parent, player, st, d, size)
   if d.k == "bases" and rafts then on = false end
   local tip = { "", { "production-plus.ov-" .. d.k }, "\n", { "production-plus.ov-" .. d.k .. "-tooltip" } }
   local ok, b = pcall(parent.add, { type = "sprite-button", style = on and "yellow_slot_button" or "slot_button",
-    sprite = pick_sprite(table.unpack(d.sprites)), tags = { pp = "ov", k = d.k }, tooltip = tip })
+    sprite = pick_sprite(table.unpack(d.sprites)), tags = { pp = "ov", k = d.k, box = box or nil }, tooltip = tip })
   if not ok then
     b = parent.add { type = "sprite-button", style = "slot_button", sprite = pick_sprite(table.unpack(d.sprites)),
-      tags = { pp = "ov", k = d.k }, tooltip = tip }
+      tags = { pp = "ov", k = d.k, box = box or nil }, tooltip = tip }
     if on then pcall(function() b.toggled = true end) end
   end
   b.style.size = size
@@ -12693,6 +12736,7 @@ end
 
 -- Open overlay k for the planet in view; scans first when there's nothing to show yet.
 function GR.ov_open(player, st, k)
+  st.om_hide = nil   -- (an overlay turned on shows its drawer)
   local surface = player.surface
   if st.pr_map then GR.pr_finish(player, st) end
   if st.lr_map then GR.lr_finish(player, st) end
@@ -22264,8 +22308,16 @@ GR.on_click0 = function(e)
   elseif action == "lg_go" then
     LG.go(player, tags.x, tags.y, tags.s)
   elseif action == "ov" then
-    GR.ov_click(player, st, tags.k == "rafts" and "bases" or tags.k)
-    GR.om_box_fill(player, st)
+    local k = tags.k == "rafts" and "bases" or tags.k
+    if tags.box and st.om_hide and GR.ov_active(st) == k and GR.OM.TOOLS[k] then
+      -- the lit button with the drawer tucked away: the drawer comes back
+      st.om_hide = nil
+      GR.om_place(player)
+    else
+      if GR.ov_active(st) ~= k then st.om_hide = nil end   -- (a new overlay opens its drawer)
+      GR.ov_click(player, st, k)
+      GR.om_box_fill(player, st)
+    end
   elseif action == "hm_keep" then
     if st.hm_map then st.hm_map.keep = not st.hm_map.keep or nil end
     GR.ov_refresh(player)
@@ -22278,13 +22330,9 @@ GR.on_click0 = function(e)
     if st.pr_map then st.pr_map.keep = not st.pr_map.keep or nil end
     GR.ov_refresh(player)
     GR.om_box_fill(player, st)
-  elseif action == "om_row" then
-    st.om_row = (st.om_row or 1) + tags.d
+  elseif action == "om_page" then
+    st.om_page = (st.om_page or 1) + tags.d
     GR.om_box_fill(player, st)
-  elseif action == "om_hide" then
-    st.om_hide = not st.om_hide or nil
-    GR.om_box_fill(player, st)
-    GR.om_place(player)
   elseif action == "ov_page" then
     GR.ov_page_click(player, st, tags.d)
   elseif action == "ov_collapse" then
