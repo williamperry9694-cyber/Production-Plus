@@ -11232,6 +11232,7 @@ function GR.om_box_fill(player, st)
   local pg = fl.add { type = "flow", direction = "horizontal" }
   pg.style.vertical_align = "center"
   pg.style.horizontal_spacing = 0
+  pg.style.right_margin = 6   -- (a little gap before the overlay buttons)
   for _, d in ipairs({ -1, 1 }) do
     if d > 0 then
       local l = pg.add { type = "label", caption = st.om_page .. "/" .. pages, tooltip = { "production-plus.om-page-tooltip" } }
