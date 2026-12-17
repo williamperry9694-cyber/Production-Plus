@@ -10994,7 +10994,7 @@ function GR.ov_build(player)
       elseif act0 == "rods" then GR.lr_opts(wing, st, "horizontal")
       elseif act0 == "heat" then
         local fl = wing.add { type = "flow", direction = "horizontal" }
-        GR.hm_opts(fl, st, "vertical")
+        GR.hm_opts(fl, st, "vertical", true)
       else GR.ov_pmin(wing, player, act0, true) end
     end
   end
@@ -11188,7 +11188,7 @@ function GR.om_place(player)
     if x then
       local k = wing.tags.k
       local w = (k == "traffic" and GR.OV.TR_OPTS * GR.OV.BTN or k == "radius" and GR.OV.BTN or k == "rods" and GR.OV.BTN
-        or k == "heat" and (GR.OV.BTN + GR.HM.LEGEND_W + 4) or GR.OV.PMIN_W) + 4
+        or k == "heat" and (GR.OV.BTN + GR.HM.ROW_W + 4) or GR.OV.PMIN_W) + 4
       wing.location = { math.floor(x - w * sc), math.floor(y) }
       pcall(function() wing.bring_to_front() end)   -- floating over the window
     end
@@ -12264,7 +12264,7 @@ end
 -- reaches. Only around the view, only charted chunks, a few blocks a tick; colours kept up
 -- to date a slice a tick. The scale's top is the hottest any heat part can get (mods
 -- included), square-root spaced so the cold end stays readable.
-GR.HM = { LEGEND_W = 96, C = 32, A = 0.2, SOFT = 1, MAX_BLOCKS = 600, BLOCKS_PER_TICK = 6, RECOLOR = 300, STALE = 600,
+GR.HM = { LEGEND_W = 96, ROW_W = 330, C = 32, A = 0.2, SOFT = 1, MAX_BLOCKS = 600, BLOCKS_PER_TICK = 6, RECOLOR = 300, STALE = 600,
   STOPS = { { 0, { 0.16, 0.27, 0.78 } }, { 0.2, { 0.16, 0.75, 0.9 } }, { 0.4, { 0.24, 0.78, 0.35 } },
     { 0.6, { 0.94, 0.86, 0.2 } }, { 0.8, { 0.98, 0.47, 0.12 } }, { 0.93, { 0.86, 0.12, 0.12 } }, { 1, { 1, 0.94, 0.9 } } } }
 -- the heat parts: names, each one's heating reach, the hottest any can get, the "runs at" points
@@ -12365,8 +12365,9 @@ function GR.hm_draw(player, st)
   m.rm = GR.lr_mode(player)
   GR.hm_view(player, st)
 end
--- the drawer: Keep, and the scale (the hottest, each "runs at" point, the warm-enough point)
-function GR.hm_opts(parent, st, dir)
+-- the drawer: Keep, and the scale (the hottest, each "runs at" point, the warm-enough point);
+-- row = one short row (the tools under the window's box), else a list (the column's drawer)
+function GR.hm_opts(parent, st, dir, row)
   local ok2, col = pcall(parent.add, { type = "frame", style = "slot_button_deep_frame", direction = dir })
   if not ok2 then col = parent.add { type = "frame", style = "inside_deep_frame", direction = dir } end
   col.style.padding = 0
@@ -12376,25 +12377,32 @@ function GR.hm_opts(parent, st, dir)
     tooltip = { "", { "production-plus.ov-pr_keep" }, "\n", { "production-plus.ov-hm_keep-tooltip" } } })
   if okb then b.style.size = GR.OV.BTN end
   local info = GR.hm_info()
-  local lg = parent.add { type = "frame", style = "inside_shallow_frame", direction = "vertical" }
-  lg.style.padding = 4
-  lg.style.width = GR.HM.LEGEND_W
-  local function row(t, cap)
+  local lg = parent.add { type = "frame", style = "inside_shallow_frame", direction = row and "horizontal" or "vertical" }
+  lg.style.padding = row and { 0, 6, 0, 6 } or 4
+  if row then
+    lg.style.height = GR.OV.BTN
+    lg.style.vertical_align = "center"
+    lg.style.width = GR.HM.ROW_W
+  else
+    lg.style.width = GR.HM.LEGEND_W
+  end
+  local function line(t, cap)
     local c = GR.hm_color(t)
     local A = GR.HM.A
     local rgb = string.format("%d,%d,%d", math.floor(c[1] / A * 255), math.floor(c[2] / A * 255), math.floor(c[3] / A * 255))
     local l = lg.add { type = "label", caption = { "", "[color=" .. rgb .. "]●[/color] ", string.format("%d°C", math.floor(t + 0.5)) },
       tooltip = cap }
     l.style.font = "default-small"
+    if row then l.style.right_margin = 6 end
   end
-  row(info.top, { "production-plus.ov-heat-top" })
+  line(info.top, { "production-plus.ov-heat-top" })
   for i, tk in ipairs(info.ticks) do
-    if i > 4 then break end
+    if i > (row and 2 or 4) then break end
     local p = prototypes.entity[tk.name]
-    row(tk.t, { "production-plus.ov-heat-runs", p and p.localised_name or tk.name })
+    line(tk.t, { "production-plus.ov-heat-runs", p and p.localised_name or tk.name })
   end
-  row(30, { "production-plus.ov-heat-warm" })
-  row(15, { "production-plus.ov-heat-cold" })
+  line(30, { "production-plus.ov-heat-warm" })
+  line(15, { "production-plus.ov-heat-cold" })
 end
 -- which blocks to have drawn: the view plus one block all round, charted only
 function GR.hm_view(player, st)
