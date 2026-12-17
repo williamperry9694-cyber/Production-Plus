@@ -11299,6 +11299,7 @@ function GR.om_any_click(e)
     end
   end
   st.om_hide = true
+  st.om_hide_t = game.tick   -- (a click that closes the window doesn't count: see close_window)
   GR.om_place(player)
 end
 
@@ -21425,6 +21426,12 @@ end
 
 local function close_window(player)
   GB.clear_marks(get_state(player.index))
+  -- the drawer keeps whether it was out or tucked away for next time; the click that closed the
+  -- window (its ✕, the button, a hotkey click) tucked it a moment ago, so that's undone
+  do
+    local st0 = get_state(player.index)
+    if st0.om_hide and st0.om_hide_t and game.tick - st0.om_hide_t <= 30 then st0.om_hide = nil end
+  end
   local frame = player.gui.screen[WINDOW]
   if frame and frame.valid then frame.destroy() end
   local sw = player.gui.screen.pp_settings
