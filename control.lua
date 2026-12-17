@@ -11168,7 +11168,7 @@ end
 -- Production Plus window. The active overlay's options (the wing) and its group list (EV.P)
 -- make one panel: left of the column, or a drawer floating under the window's bar while the
 -- window is open (tucked away by a click elsewhere, the overlay stays on).
-GR.OM = { BTN = 28, PER = 4, TOP = 112, PAD_R = 14, GAP = 4 }
+GR.OM = { BTN = 40, PER = 4, TOP = 124, PAD_R = 14, GAP = 4 }   -- (BTN as the minimap column's)
 -- Top-right corner of the options panel on screen (px), or nil when it shouldn't show.
 function GR.om_anchor(player)
   local st = get_state(player.index)
@@ -11270,10 +11270,17 @@ function GR.om_any_click(e)
   local el
   pcall(function() el = e.element end)
   if el and el.valid then
-    local p = el
+    -- (the bar's own row is stretched across the window by a spacer: a click on that spacer
+    -- is a click elsewhere)
+    local spacer = st.om_box.children[1]
+    local p, prev = el, nil
     while p do
-      if p == wing or p == st.om_box then return end
-      p = p.parent
+      if p == wing then return end
+      if p == st.om_box then
+        if prev and prev ~= spacer then return end
+        break
+      end
+      prev, p = p, p.parent
     end
   else
     local c
@@ -11285,10 +11292,10 @@ function GR.om_any_click(e)
       local per = GR.ov_pages()
       local bar_w = (per * O.BTN + 60) * sc
       local wl = wing.location
-      local ww = (x - (wl.x or wl[1]))
       local cx, cy = c.x or c[1], c.y or c[2]
-      -- the bar: above the anchor; the drawer: under it
-      if cx >= x - math.max(bar_w, ww) - 4 * sc and cx <= x + 4 * sc and cy >= y - (O.BTN + 10) * sc and cy <= y + (O.BTN + 16) * sc then return end
+      -- the bar: just above the anchor; the drawer: from its own left edge, just under it
+      if cx >= x - bar_w and cx <= x and cy >= y - (O.BTN + 6) * sc and cy <= y then return end
+      if cx >= (wl.x or wl[1]) and cx <= x and cy >= y and cy <= y + (GR.OV.BTN + 8) * sc then return end
     end
   end
   st.om_hide = true
