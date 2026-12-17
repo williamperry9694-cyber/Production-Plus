@@ -92,6 +92,24 @@ data:extend({
     hidden = true,
   },
   {
+    -- pins: no cap on how many a graph holds (default: 10)
+    type = "bool-setting",
+    name = "pp-pins-uncap",
+    setting_type = "runtime-per-user",
+    default_value = false,
+    order = "hp",
+    hidden = true,
+  },
+  {
+    -- graph keys: the graph takes the keyboard on hover (off: after clicking it)
+    type = "bool-setting",
+    name = "pp-graph-keys-hover",
+    setting_type = "runtime-per-user",
+    default_value = true,
+    order = "hk",
+    hidden = true,
+  },
+  {
     -- that column tucked away behind the minimap
     type = "bool-setting",
     name = "pp-ov-collapsed",

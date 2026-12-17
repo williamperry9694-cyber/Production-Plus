@@ -94,8 +94,8 @@ for i, c in ipairs({
   LINE_COLORS[i] = { r = c[1] / 255, g = c[2] / 255, b = c[3] / 255 }
 end
 local CLR = {
-  GRAPH_BG = { r = 0.05, g = 0.05, b = 0.05 },
-  GRID = { r = 0.15, g = 0.15, b = 0.15 },
+  GRAPH_BG = { r = 0.047, g = 0.039, b = 0.051 },   -- near-black, a touch of violet
+  GRID = { r = 0.15, g = 0.137, b = 0.157 },
   ZERO = { r = 0.6, g = 0.6, b = 0.6 },
   LABEL = { r = 100 / 255, g = 100 / 255, b = 100 / 255 },
   BAR_IDLE = { r = 0.5, g = 0.5, b = 0.5 },
@@ -279,7 +279,12 @@ local function migrate()
   storage.format = DATA_FORMAT
 end
 
-script.on_configuration_changed(migrate)
+script.on_configuration_changed(function(e)
+  migrate(e)
+  -- mods added or changed: the graphs' surface back in daylight straight away
+  local gs = game.surfaces[GRAPH_SURFACE]
+  if gs and gs.valid and not gs.always_day then gs.always_day = true end
+end)
 
 ---------------------------------------------------------------------------
 -- Graph surface
@@ -971,7 +976,11 @@ function KIND.chips(st, view, rows, hidden)
 end
 
 function KIND.gmr(g) return g.labels and (M_RIGHT + 48) or M_RIGHT end
-local function gdx(g) return (g.w - KIND.gmr(g) - gml(g)) / (POINTS - 1) end
+function KIND.vp(g)
+  if g and g.vspan then return math.min(POINTS, math.ceil(g.vspan) + 1) end   -- mid-stretch: one spare
+  return math.max(12, math.floor(POINTS / ((g and g.xz) or 1) + 0.5))
+end
+local function gdx(g) return (g.w - KIND.gmr(g) - gml(g)) / ((g.vspan or KIND.vp(g)) - 1) end
 
 local function graph_key(st)
   if st.kind == "logistics" then return LG.gkey(st) end
@@ -1154,9 +1163,13 @@ local function destroy_graph_objects(g)
     for _, o in ipairs(mk) do if o.valid then o.destroy() end end
   end
   for _, o in pairs(g.gaps or {}) do if o.valid then o.destroy() end end
+  for _, l in pairs(g.gapx or {}) do for _, o in ipairs(l) do if o.valid then o.destroy() end end end
+  for _, sx in pairs(g.segx or {}) do for _, l in pairs(sx) do for _, o in ipairs(l) do if o.valid then o.destroy() end end end end
+  KIND.tip_kill(g)
   if g.xh then KIND.xh_objs_kill(g.xh) end
   KIND.pins_kill(g)
   g.statics, g.segs, g.vals, g.icons, g.marks, g.mark_t, g.gaps = {}, {}, {}, {}, {}, nil, {}
+  g.gapx, g.segx = {}, {}
 end
 
 local function clear_graphs(st)
@@ -1169,6 +1182,8 @@ local function clear_graphs(st)
   if st.vul_tab or st.vul_tab_mark then EV.kill(st.vul_tab); EV.kill(st.vul_tab_mark); st.vul_tab, st.vul_tab_mark = nil, nil end
   for _, g in pairs(st.graphs or {}) do
     destroy_graph_objects(g)
+    KIND.fade_kill(g)
+    KIND.ov_kill(g)
     if g.fit and g.fit.valid then g.fit.destroy() end
     g.fit = nil
   end
@@ -1192,17 +1207,18 @@ end
 local function seg_style(g, si)
   local d0 = g.descs[si]
   local base = (d0 and d0.color) or LINE_COLORS[si]
-  local k = math.min(2.5, 1 + ((g.zoom or 1) - 1) * 0.5)   -- zoomed in: thicker lines (up to 2.5x from 4x on)
-  if d0 and d0.pl then return base, (d0.thick and 2.5 or (d0.own and 1 or 1.5)) * k end   -- totals: not tied to row hover
+  local k = 1   -- (zoom no longer thickens the lines: they got hard to read)
+  if d0 and d0.pl then return base, (d0.thick and 2.5 or (d0.own and 1 or 1.5)) * k, 1 end   -- totals: not tied to row hover
   local hk = g.hover   -- hovered (row or crosshair), else the lines clicked on the graph
   local desc = g.descs[si]
   if not hk then
-    if not (g.sel and next(g.sel)) then return base, k end
-    if desc and g.sel[desc.key] then return base, 2.5 * k end
-    return { r = base.r * 0.3, g = base.g * 0.3, b = base.b * 0.3 }, k
+    if not (g.sel and next(g.sel)) then return base, k, 1 end
+    if desc and g.sel[desc.key] then return base, 1.75 * k, 1 end
+    return { r = base.r * 0.3, g = base.g * 0.3, b = base.b * 0.3 }, k, 0.3
   end
-  if desc and desc.key == hk then return base, 2.5 * k end
-  return { r = base.r * 0.3, g = base.g * 0.3, b = base.b * 0.3 }, k
+  if desc and desc.key == hk then return base, 1.75 * k, 1 end
+  if desc and g.sel and g.sel[desc.key] then return base, 1.75 * k, 1 end   -- pinned: stays lit
+  return { r = base.r * 0.3, g = base.g * 0.3, b = base.b * 0.3 }, k, 0.3
 end
 
 local ICN = { PX = 20, GAP = 6, SPACING = 21,
@@ -1294,7 +1310,13 @@ end
 -- The crosshair (like the game's production graph): a line down where the mouse is (its
 -- column), a line from the axis to the nearest line's point at the mouse's height (its cell),
 -- a dot there and the cell's tooltip with that line's value and how long ago.
-KIND.XCOL = 6   -- px per hover column
+KIND.XCOL = 3   -- px per hover column
+KIND.STALL_R = 10    -- the crosshair stalls on a peak / valley tip this close (px, all round) to the cursor
+KIND.STALL_KEEP = 2  -- ... the one it's on holds by this many px
+KIND.SNAP_KEEP = 0   -- the high / low it is on wins ties by this many px (no flicker between two)
+KIND.SNAP_PROM = 0.01   -- every high / low: standing out by 1% of the height shown
+KIND.SNAP_NB = 3        -- ... against the line about this many px to each side
+KIND.XH_YEASE = 1   -- share of the way the dot's height eases to the line each tick
 KIND.XH_EASE = 0.45   -- share of the way the dot slides toward the mouse's column each tick
 KIND.XH_COLOR = { r = 0.85, g = 0.85, b = 0.82, a = 0.6 }
 -- The line the dot rides is highlighted (the others dimmed) like a hovered row's; leaving puts
@@ -1304,18 +1326,145 @@ function KIND.xh_restyle(g, key)
   g.hover = key
   KIND.restyle(g)
 end
+-- Highlighting eases over a few frames (lines brighten / dim instead of switching); a very
+-- busy graph switches at once to keep it cheap.
+KIND.FADE_MAX = 2400   -- segments: above this, no fading
+function KIND.line_apply(g, si, f, w)
+  local d0 = g.descs[si]
+  local base = (d0 and d0.color) or LINE_COLORS[si]
+  local color = f >= 0.999 and base or { r = base.r * f, g = base.g * f, b = base.b * f }
+  for _, obj in pairs(g.segs[si] or {}) do
+    if obj.valid then obj.color = color; obj.width = w end
+  end
+  for _, l in pairs(g.segx and g.segx[si] or {}) do
+    for _, obj in ipairs(l) do if obj.valid then obj.color = color; obj.width = w end end
+  end
+  local tp = g.tips and g.tips[si]
+  if tp and tp.valid then tp.color = color; tp.width = w end
+  local ic = g.icons and g.icons[si]
+  if ic and ic.objs.lead.valid then ic.objs.lead.color = color end
+end
 function KIND.restyle(g)
-  for si, segs in pairs(g.segs or {}) do
-    local color, width = seg_style(g, si)
+  local n = 0
+  for _, segs in pairs(g.segs or {}) do for _ in pairs(segs) do n = n + 1 end end
+  local fade = n <= KIND.FADE_MAX
+  g.ltgt, g.lcur = g.ltgt or {}, g.lcur or {}
+  for si in pairs(g.segs or {}) do
+    local _, width, f = seg_style(g, si)
     local d0 = g.descs[si]
     if not (d0 and d0.pl) then
-      for _, obj in pairs(segs) do
-        if obj.valid then obj.color = color; obj.width = width end
+      g.ltgt[si] = { f = f, w = width }
+      local cur = g.lcur[si]
+      if fade and cur then
+        if cur.f ~= f or cur.w ~= width then g.lfading, g.anim = true, true end
+      else
+        g.lcur[si] = { f = f, w = width }
+        KIND.line_apply(g, si, f, width)
       end
-      local ic = g.icons and g.icons[si]
-      if ic and ic.objs.lead.valid then ic.objs.lead.color = color end
     end
   end
+end
+-- after a full redraw the lines are drawn at their target look
+function KIND.lines_settled(g)
+  g.ltgt, g.lcur, g.lfading = {}, {}, nil
+  for si in pairs(g.segs or {}) do
+    local _, w, f = seg_style(g, si)
+    g.ltgt[si], g.lcur[si] = { f = f, w = w }, { f = f, w = w }
+  end
+end
+-- Small animations, stepped every tick while any runs: line highlight fades, fading-out and
+-- fading-in drawings (removed pins, old / new grid labels), the pin pop, the scale "whoosh".
+KIND.FADE_T = 10   -- ticks a fade takes
+KIND.POP_T = 10    -- ticks a new pin's pop takes
+function KIND.fade_out(g, objs)
+  local list = {}
+  for _, ob in pairs(objs) do
+    if type(ob) ~= "number" and ob.valid then
+      local ok, c = pcall(function() return ob.color end)
+      if ok and c then list[#list + 1] = { o = ob, c = c } else ob.destroy() end
+    end
+  end
+  if #list == 0 then return end
+  g.ofade = g.ofade or {}
+  g.ofade[#g.ofade + 1] = { t = game.tick, list = list }
+  g.anim = true
+end
+function KIND.fade_in(g, objs)
+  local list = {}
+  for _, ob in pairs(objs) do
+    if ob.valid then
+      local ok, c = pcall(function() return ob.color end)
+      if ok and c then
+        list[#list + 1] = { o = ob, c = c }
+        ob.color = { r = 0, g = 0, b = 0, a = 0 }
+      end
+    end
+  end
+  if #list == 0 then return end
+  g.ifade = g.ifade or {}
+  g.ifade[#g.ifade + 1] = { t = game.tick, list = list }
+  g.anim = true
+end
+function KIND.fade_kill(g)
+  for _, e in ipairs(g.ofade or {}) do for _, x in ipairs(e.list) do if x.o.valid then x.o.destroy() end end end
+  g.ofade, g.ifade = nil, nil
+end
+function KIND.fade_col(c, f)
+  return { r = (c.r or c[1] or 0) * f, g = (c.g or c[2] or 0) * f, b = (c.b or c[3] or 0) * f, a = (c.a or c[4] or 1) * f }
+end
+function KIND.anim_step(g)
+  local busy = false
+  local tick = game.tick
+  if g.lfading and tick % 2 == 0 then
+    local more = false
+    for si, t in pairs(g.ltgt or {}) do
+      local c = g.lcur[si]
+      if c and (c.f ~= t.f or c.w ~= t.w) then
+        c.f, c.w = c.f + (t.f - c.f) * 0.5, c.w + (t.w - c.w) * 0.5
+        if math.abs(t.f - c.f) < 0.04 and math.abs(t.w - c.w) < 0.06 then c.f, c.w = t.f, t.w else more = true end
+        KIND.line_apply(g, si, c.f, c.w)
+      end
+    end
+    g.lfading = more or nil
+  end
+  if g.lfading then busy = true end
+  if g.ofade then
+    for i = #g.ofade, 1, -1 do
+      local e = g.ofade[i]
+      local f = 1 - (tick - e.t) / KIND.FADE_T
+      if f <= 0 then
+        for _, x in ipairs(e.list) do if x.o.valid then x.o.destroy() end end
+        table.remove(g.ofade, i)
+      else
+        for _, x in ipairs(e.list) do if x.o.valid then x.o.color = KIND.fade_col(x.c, f) end end
+      end
+    end
+    if #g.ofade == 0 then g.ofade = nil else busy = true end
+  end
+  if g.ifade then
+    for i = #g.ifade, 1, -1 do
+      local e = g.ifade[i]
+      local f = (tick - e.t) / KIND.FADE_T
+      if f >= 1 then
+        for _, x in ipairs(e.list) do if x.o.valid then x.o.color = x.c end end
+        table.remove(g.ifade, i)
+      else
+        for _, x in ipairs(e.list) do if x.o.valid then x.o.color = KIND.fade_col(x.c, f) end end
+      end
+    end
+    if #g.ifade == 0 then g.ifade = nil else busy = true end
+  end
+  if g.pin_pop then
+    if tick - g.pin_pop.t <= KIND.POP_T + 1 then busy = true else g.pin_pop = nil end
+  end
+  if g.wh then
+    local t = (tick - g.wh.t) / 14
+    if g.cam and g.cam.valid then
+      if t >= 1 then g.cam.zoom = g.wh.z; g.wh = nil
+      else g.cam.zoom = g.wh.z * (1 + 0.07 * math.sin(math.pi * t)); busy = true end
+    else g.wh = nil end
+  end
+  g.anim = busy or nil
 end
 -- Lines clicked on the graph: they stay highlighted (the others dimmed) after the mouse leaves,
 -- each with a dot pinned where it was clicked (it scrolls away with time).
@@ -1347,78 +1496,137 @@ function KIND.graph_select(st, g, key, q)
   if not (g.panel and key) then return false end
   local sel = KIND.gsel(st, g.panel, g.skind)
   local fs = KIND.fitsel(st, g.panel)
-  if sel[key] then
-    sel[key], fs[key] = nil, nil
+  -- every click leaves a pin where it was (the crosshair carries on); up to MAX_PINS a graph
+  local n = 0
+  for _, pin in pairs(sel) do n = n + #KIND.pin_ts(pin) end
+  local pl = game.get_player(g.pin_pi or 0)
+  if n >= (pl and KIND.max_pins(pl) or KIND.MAX_PINS) or not q then return true end
+  local t = q * (g.pin_tq or 1)
+  local base = getmetatable(st) and type(getmetatable(st).__index) == "table" and getmetatable(st).__index or st
+  base.pin_seq = (base.pin_seq or 0) + 1
+  local pin = sel[key]
+  if type(pin) == "table" then
+    local ts = KIND.pin_ts(pin)
+    ts[#ts + 1] = t
+    pin.ns = pin.ns or {}
+    pin.ns[#ts] = base.pin_seq
   else
-    local n = 0
-    for _ in pairs(sel) do n = n + 1 end
-    if n >= KIND.MAX_PICKS then return true end
-    sel[key], fs[key] = { q = q }, true
+    sel[key], fs[key] = { ts = { t }, ns = { base.pin_seq } }, true
   end
+  local np = sel[key] and #KIND.pin_ts(sel[key]) or 1
+  g.pin_pop, g.anim = { id = key .. "#" .. np, t = game.tick }, true   -- the new pin pops in
   return true
 end
--- Right-click on a graph: let go of every line clicked on it.
+function KIND.unpin_last(st, g, only)
+  if not g.panel then return false end
+  local sel, fs = KIND.gsel(st, g.panel, g.skind), KIND.fitsel(st, g.panel)
+  if only and not sel[only] then return true end
+  local bk, bi, bn, bt
+  for k, pin in pairs(sel) do
+    if not only or k == only then
+    local ts = KIND.pin_ts(pin)
+    for i, t in ipairs(ts) do
+      local n = (pin.ns and pin.ns[i]) or 0
+      if not bn or n > bn or (n == bn and t > bt) then bk, bi, bn, bt = k, i, n, t end
+    end
+    end
+  end
+  if not bk then return only and true or KIND.graph_unselect(st, g) end
+  local pin = sel[bk]
+  table.remove(pin.ts, bi)
+  if pin.ns then table.remove(pin.ns, bi) end
+  if #pin.ts == 0 then sel[bk], fs[bk] = nil, nil end
+  if not next(sel) then return KIND.graph_unselect(st, g) end
+  return true
+end
+-- Shift + right-click on a graph: let go of every line clicked on it (and its time spread).
 function KIND.graph_unselect(st, g)
   if not g.panel then return false end
   local sel, fs = KIND.gsel(st, g.panel, g.skind), KIND.fitsel(st, g.panel)
   for k in pairs(sel) do sel[k], fs[k] = nil, nil end
+  if g.xkey and (g.xz or g.xoff) then
+    if st.gxz then st.gxz[g.xkey] = nil end
+    if st.gxoff then st.gxoff[g.xkey] = nil end
+    g.xz, g.xoff, g.dirty, g.pvis, g.xsub, g.pan_left = nil, nil, true, nil, nil, nil
+    g.st_to, g.vspan = nil, nil
+  end
   return true
 end
 -- Where pinned dots stop scrolling left (share of the plot from its left edge): + / − over the
 -- graph step it from one time mark on the axis to the next, kept per graph; the reset button puts it back.
 KIND.MARK, KIND.MARK_STEP = 0.1, 0.1   -- one step = one time mark on the axis (a tenth)
-function KIND.mark_move(st, zk, d)
-  st.gmark = st.gmark or {}
-  local m = (st.gmark[zk] or KIND.MARK) + d * KIND.MARK_STEP
-  m = math.max(0, math.min(0.9, math.floor(m / KIND.MARK_STEP + 0.5) * KIND.MARK_STEP))
-  st.gmark[zk] = (math.abs(m - KIND.MARK) > 1e-6) and m or nil
-  for _, g in pairs(KIND.all_graphs(st)) do if g.xkey == zk then g.mark = st.gmark[zk] end end
-end
 function KIND.pins_kill(g)
   for _, po in pairs(g.pin_objs or {}) do
-    for _, o in pairs(po) do if o.valid then o.destroy() end end
+    for _, o in pairs(po) do if type(o) ~= "number" and o.valid then o.destroy() end end
   end
+  for _, gp in pairs(g.pin_gap or {}) do
+    for _, o in pairs(gp) do if o.valid then o.destroy() end end
+  end
+  for _, o in pairs(g.pin_total or {}) do if o.valid then o.destroy() end end
+  g.pin_gap, g.pin_total = nil, nil
   g.pin_objs = nil
   if g.mark_obj and g.mark_obj.valid then g.mark_obj.destroy() end
   g.mark_obj = nil
 end
 KIND.PIN_LINE = { r = 0.85, g = 0.85, b = 0.82, a = 0.25 }
+-- A pin's moments, in ticks: { ts = { t1, t2, ... } }. Ticks don't depend on the time scale,
+-- so pins stay on their moment when it changes. (Older pins stored a point index: dropped.)
+function KIND.pin_ts(pin)
+  if type(pin) ~= "table" then return {} end
+  pin.ts = pin.ts or {}
+  pin.q, pin.qs = nil, nil
+  return pin.ts
+end
+KIND.MAX_PINS = 10
+function KIND.max_pins(player)
+  local v = false
+  pcall(function() v = player.mod_settings["pp-pins-uncap"].value end)
+  return v and math.huge or KIND.MAX_PINS
+end
+-- When the oldest pin reaches the mark, the tab steps up to the next time scale (pins carry
+-- over); switched off per graph, a pin stops at the mark and rides the line instead.
 function KIND.pins_place(g, o, vl, at, nq, pi, tq)
   local objs = g.pin_objs or {}
   g.pin_objs = objs
+  tq = tq or 1
   local x0, x1 = gml(g), g.w - KIND.gmr(g)
   local y0, y1 = M_TOP, gh(g) - gmb(g)
   local seen = {}
-  -- the mouse over the graph: every pin follows the crosshair's line down (each on its own
-  -- line); when it leaves they keep that moment, scroll left and stop at the mark
-  local h = g.xh
-  local fx = h and not h.hidden and h.sx and h.vl and h.vl.valid and h.sx or nil
+  local xmin = x0 + (x1 - x0) * (g.mark or KIND.MARK)
+  local step_on = not g.cmp_off
+  -- follow pins: once per time scale, spread and centre so the pins show
+  if not g.fp_off and next(g.pins or {}) and g.fp_scale ~= (g.pin_tq or 0) then
+    g.fp_scale = g.pin_tq or 0
+    local st0 = get_state(pi)
+    if st0 and st0.fp_pending and game.tick - st0.fp_pending < 120 then KIND.fit_pins(st0, g) end
+  end
   for si, desc in ipairs(g.descs) do
     local pin = desc.key and g.pins and g.pins[desc.key]
-    if fx and pin and type(pin) ~= "table" then pin = { }; g.pins[desc.key] = pin end
-    if fx and pin then pin.q = g.base + ((vl - o.x) / PX + fx - x0) / gdx(g) end
-    local q = type(pin) == "table" and pin.q
-    if q then
-      -- graph pixel of point q: world_x(q) back through the camera's left edge
-      local x = fx or (o.x + (x0 + (q - g.base) * gdx(g)) * PX - vl) / PX
-      -- it doesn't scroll past the mark (10% from the left unless moved): it stops there and
-      -- rides the line
-      local xmin = x0 + (x1 - x0) * (g.mark or KIND.MARK)
+    local ts = KIND.pin_ts(pin)
+    for pn, t in ipairs(ts) do
+      local q = t / tq
+      local x = (o.x + (x0 + (q - g.base) * gdx(g)) * PX - vl) / PX
+      local id = desc.key .. "#" .. pn
+      g.pvis = g.pvis or {}
+      if x >= xmin then g.pvis[id] = true end
       if x < xmin then
-        x = xmin
-        q = g.base + ((vl - o.x) / PX + x - x0) / gdx(g)
-        pin.q = q
+        -- a pin keeps its moment for good (so it shows again on a longer time scale): past the
+        -- mark it just goes on scrolling left and out of view. Only one that scrolled to the mark
+        -- in view on this graph steps the scale up (Step up on); one already out of view (say,
+        -- pinned while paused, long ago) doesn't.
+        if step_on and g.pvis[id] and x >= x0 - 2 and not g.step_done then g.step_req = true end
+        if x < x0 then x = nil end
       end
       local qa = math.floor(q)
       local vals = g.vals[si]
       local va, vb = vals and vals[qa], vals and vals[qa + 1]
       local v = (va and vb) and (va + (vb - va) * (q - qa)) or va or vb
-      if x <= x1 and v then
-        seen[desc.key] = true
-        local po = objs[desc.key]
+      if x and x <= x1 and v then
+        seen[id] = true
+        local po = objs[id]
         local lc = desc.color or LINE_COLORS[si]
         if not (po and po.dot and po.dot.valid) then
-          if po then for _, ob in pairs(po) do if ob.valid then ob.destroy() end end end
+          if po then for _, ob in pairs(po) do if type(ob) ~= "number" and ob.valid then ob.destroy() end end end
           local surface, players, P = graph_surface(), { pi }, { 0, 0 }
           po = {
             vl = rendering.draw_line { color = KIND.PIN_LINE, width = 1, from = P, to = P, surface = surface, players = players, dash_length = 2 * PX, gap_length = 2 * PX },
@@ -1426,25 +1634,110 @@ function KIND.pins_place(g, o, vl, at, nq, pi, tq)
             ring = rendering.draw_circle { color = { r = 1, g = 1, b = 1, a = 0.9 }, radius = 5 * PX, width = 1, filled = false, target = P, surface = surface, players = players },
             txt = rendering.draw_text { text = "", color = lc, target = P, alignment = "left", vertical_alignment = "bottom", scale = 0.7, surface = surface, players = players },
           }
-          objs[desc.key] = po
+          objs[id] = po
         end
         local y = ypx(g, v)
         local rv = v
         if desc.own and g.own_k and g.own_k ~= 0 then rv = (v - (g.own_off or 0)) / g.own_k end
         if desc.neg then rv = -rv end
         po.vl.from, po.vl.to = at({ x, y0 }), at({ x, y1 })
-        po.vl.visible = not fx   -- following: the crosshair's own line is there
         po.dot.target, po.ring.target = at({ x, y }), at({ x, y })
         po.dot.color = lc
-        local secs = math.max(0, (nq - q) * (tq or 1)) / 60
-        local ago = secs < 59.5 and string.format("%ds", math.floor(secs + 0.5))
-          or secs < 3600 and string.format("%.1fm", secs / 60) or string.format("%.1fh", secs / 3600)
+        -- a new pin pops in: grows past its size and settles
+        local pp = g.pin_pop
+        local s = 1
+        if pp and pp.id == id then
+          local a = (game.tick - pp.t) / KIND.POP_T
+          if a < 0.4 then s = 0.3 + (a / 0.4) * 1.3 elseif a < 1 then s = 1.6 - 0.6 * (a - 0.4) / 0.6 end
+        end
+        if po.s ~= s then po.dot.radius, po.ring.radius, po.s = 4 * PX * s, 5 * PX * s, s end
+        po.x, po.t, po.si, po.lc = x, ts[pn], si, lc
         local right = x > x1 - 70
         po.txt.alignment = right and "right" or "left"
         po.txt.target = at({ x + (right and -6 or 6), y - 4 })
+        local secs = math.max(0, game.tick - ts[pn]) / 60
+        local ago = secs < 59.5 and string.format("%ds", math.floor(secs + 0.5))
+          or secs < 3600 and string.format("%.1fm", secs / 60) or string.format("%.1fh", secs / 3600)
         po.txt.text = KIND.xh_value(g, rv) .. " · " .. ago
       end
     end
+  end
+  -- the time between neighbouring pins: a bracket and a "Δ" tag along the top
+  local drawn = {}
+  for id, po in pairs(objs) do
+    if seen[id] and po.x then drawn[#drawn + 1] = po end
+  end
+  table.sort(drawn, function(a, b) return a.x < b.x end)
+  g.pin_gap = g.pin_gap or {}
+  local used = 0
+  local total, tgaps = 0, 0
+  for i = 2, #drawn do
+    local a, b = drawn[i - 1], drawn[i]
+    if b.x - a.x >= 24 then
+      used = used + 1
+      local gp = g.pin_gap[used]
+      if not (gp and gp.txt and gp.txt.valid and gp.ln and gp.ln.valid) then
+        if gp then for _, ob in pairs(gp) do if ob.valid then ob.destroy() end end end
+        local surface, players, P = graph_surface(), { pi }, { 0, 0 }
+        gp = {
+          ln = rendering.draw_line { color = { r = 0.75, g = 0.75, b = 0.72, a = 0.5 }, width = 1, from = P, to = P, surface = surface, players = players },
+          txt = rendering.draw_text { text = "", color = { r = 0.82, g = 0.82, b = 0.8 }, target = P, alignment = "center", vertical_alignment = "bottom", scale = 0.65, surface = surface, players = players },
+        }
+        g.pin_gap[used] = gp
+      end
+      local yb = y0 + 10
+      gp.ln.from, gp.ln.to = at({ a.x + 3, yb }), at({ b.x - 3, yb })
+      gp.txt.target = at({ (a.x + b.x) / 2, yb - 1 })
+      local d = math.abs(b.t - a.t) / 60
+      gp.txt.text = "Δ " .. (d < 59.5 and string.format("%ds", math.floor(d + 0.5)) or d < 3600 and string.format("%.1fm", d / 60) or string.format("%.1fh", d / 3600))
+      -- how many went by in between: the right-hand pin's line, summed point by point
+      local cnt
+      local vals = b.si and g.vals[b.si]
+      if vals then
+        local qa, qb = math.floor(a.t / tq), math.floor(b.t / tq)
+        local sum, have = 0, false
+        for q = qa + 1, qb do
+          local v = vals[q]
+          if v then sum, have = sum + v * tq / 3600, true end
+        end
+        if have then cnt = sum end
+      end
+      if not (gp.n and gp.n.valid) then
+        gp.n = rendering.draw_text { text = "", color = { r = 0.7, g = 0.7, b = 0.68 }, target = { 0, 0 }, alignment = "center", vertical_alignment = "top", scale = 0.6, surface = graph_surface(), players = { pi } }
+      end
+      gp.n.target = at({ (a.x + b.x) / 2, yb + 1 })
+      gp.n.text = cnt and ("≈ " .. KIND.xh_value(g, cnt):gsub("/m$", "")) or ""
+      if cnt then total, tgaps = total + cnt, tgaps + 1 end
+      gp.n.color = b.lc or gp.n.color
+    end
+  end
+  -- the total across every gap, under the counts (with three or more pins)
+  if tgaps >= 2 and #drawn >= 3 then
+    local xa, xb = drawn[1].x, drawn[#drawn].x
+    local yt = y0 + 24
+    local tt = g.pin_total
+    if not (tt and tt.ln and tt.ln.valid and tt.txt and tt.txt.valid) then
+      if tt then for _, ob in pairs(tt) do if ob.valid then ob.destroy() end end end
+      local surface, players, P = graph_surface(), { pi }, { 0, 0 }
+      tt = {
+        ln = rendering.draw_line { color = { r = 0.75, g = 0.75, b = 0.72, a = 0.35 }, width = 1, from = P, to = P, surface = surface, players = players, dash_length = 2 * PX, gap_length = 2 * PX },
+        txt = rendering.draw_text { text = "", color = { r = 0.9, g = 0.9, b = 0.86 }, target = P, alignment = "center", vertical_alignment = "top", scale = 0.65, surface = surface, players = players },
+      }
+      g.pin_total = tt
+    end
+    tt.ln.from, tt.ln.to = at({ xa + 3, yt }), at({ xb - 3, yt })
+    tt.txt.target = at({ (xa + xb) / 2, yt + 1 })
+    local d = math.abs(drawn[#drawn].t - drawn[1].t) / 60
+    local dt = d < 59.5 and string.format("%ds", math.floor(d + 0.5)) or d < 3600 and string.format("%.1fm", d / 60) or string.format("%.1fh", d / 3600)
+    tt.txt.text = "Σ ≈ " .. KIND.xh_value(g, total):gsub("/m$", "") .. "  (" .. dt .. ")"
+  elseif g.pin_total then
+    for _, ob in pairs(g.pin_total) do if ob.valid then ob.destroy() end end
+    g.pin_total = nil
+  end
+  for i = #g.pin_gap, used + 1, -1 do
+    local gp = g.pin_gap[i]
+    for _, ob in pairs(gp) do if ob.valid then ob.destroy() end end
+    g.pin_gap[i] = nil
   end
   -- the mark itself, faint
   local xm = x0 + (x1 - x0) * (g.mark or KIND.MARK)
@@ -1455,7 +1748,7 @@ function KIND.pins_place(g, o, vl, at, nq, pi, tq)
   g.mark_obj.from, g.mark_obj.to = at({ xm, y0 }), at({ xm, y1 })
   for k, po in pairs(objs) do
     if not seen[k] then
-      for _, ob in pairs(po) do if ob.valid then ob.destroy() end end
+      KIND.fade_out(g, po)   -- a removed pin fades away
       objs[k] = nil
     end
   end
@@ -1481,9 +1774,12 @@ function KIND.xh_kill(g)
   if g and g.xh then KIND.xh_unlight(g, g.xh); KIND.xh_objs_kill(g.xh); g.xh = nil end
 end
 -- Left a cell: hide it (moving to the next cell shows it again the same tick, no new objects).
-function KIND.xh_off(st, zk)
+function KIND.xh_off(st, zk, el)
   for _, g in pairs(KIND.all_graphs(st)) do
     local h = g.xkey == zk and g.xh
+    -- (the game can report entering the next cell before leaving this one: a leave from a
+    -- cell the crosshair has already moved off changes nothing)
+    if h and el and h.cell and h.cell.valid and h.cell ~= el then h = nil end
     if h then
       h.hidden, h.off_tick = true, game.tick
       h.fresh = true   -- next tick: still away, the highlight goes (moving to the next cell: no flicker)
@@ -1512,7 +1808,7 @@ function KIND.xh_split(st, el)
   el.destroy()
   local v = fl.add { type = "flow", direction = "vertical", index = idx }
   v.style.vertical_spacing = 0
-  local n = KIND.BANDS
+  local n = math.max(1, math.min(KIND.BANDS, math.floor(t.h / 3)))
   local rh = math.floor(t.h / n)
   for i = 1, n do
     local b = v.add { type = "empty-widget", raise_hover_events = true, tags = { pp = "gband", zk = t.zk, i = i, n = n, c = t.c } }
@@ -1535,6 +1831,49 @@ function KIND.xh_set(player, st, zk, c, row, cell)
   h.fresh = true   -- placed on the next tick, not the next scroll step
   g.xh = h   -- drawn by place_statics (every couple of ticks)
 end
+-- The camera zoom at which a graph exactly fills its box: the box grows with the UI scale,
+-- the world view doesn't (measured in game: 66-67% at 200% UI scale).
+function KIND.fit_zoom(p)
+  local ds = 1
+  pcall(function() ds = p.display_scale or 1 end)
+  return ds / 3
+end
+function KIND.g2d(g, gx, gy, pi)
+  -- the graph fills its box (the graph scale is set so it does): a spot in the box is the same
+  -- spot on the graph. (Working it out from the UI scale and camera zoom was off by up to a
+  -- fifth on some screens, so the crosshair drifted toward the middle, away from the mouse.)
+  local r = 1
+  local W, H = g.w, gh(g)
+  return W / 2 + (gx - W / 2) * r, gy and (H / 2 + (gy - H / 2) * r)
+end
+KIND.RED_ZONE = { r = 0.63, g = 0.12, b = 0.27, a = 0.7 }   -- where one paired line passes the other
+-- A red zone under the crosshair: what's happening there, how far over and for how long.
+function KIND.red_zone_text(g, q, tq)
+  if not (g.brownout and not g.storms and g.gaps) then return nil end
+  local qi = math.floor(q + 0.5)
+  if not (g.gaps[qi] or g.gaps[qi + 1]) then return nil end
+  if not g.gaps[qi] then qi = qi + 1 end
+  local P, D = g.vals[1], g.vals[2]
+  if not (P and D) then return nil end
+  local a, b = qi, qi
+  while g.gaps[a - 1] do a = a - 1 end
+  while g.gaps[b + 1] do b = b + 1 end
+  local here = math.max(0, (D[qi] or 0) - (P[qi] or 0))
+  local peak = 0
+  for k = a - 1, b do
+    local d = (D[k] or 0) - (P[k] or 0)
+    if d > peak then peak = d end
+  end
+  local dur = math.max(1, b - a + 1) * (tq or 1)
+  local key = g.unit == "W" and "xh-red-power" or (g.red_txt or "xh-red")
+  return { "production-plus." .. key, KIND.xh_value(g, here), KIND.xh_value(g, peak), KIND.xh_dur(dur) }
+end
+function KIND.xh_dur(ticks)
+  local s = ticks / 60
+  if s < 59.5 then return string.format("%d s", math.floor(s + 0.5)) end
+  if s < 3600 then return string.format("%.1f min", s / 60) end
+  return string.format("%.1f h", s / 3600)
+end
 function KIND.xh_name(sprite)
   local t, n = sprite:match("^([%w%-]+)/(.+)$")
   if not t then return nil end
@@ -1550,6 +1889,10 @@ function KIND.xh_value(g, v)
   if g.unit == "%" then return string.format("%.0f%%", v) end
   return short(v) .. (g.rate and "/m" or "")
 end
+KIND.XH_CL = 6        -- lines this close (px) at the cursor count as bunched
+KIND.XH_SLICE = 8     -- each bunched line gets a slice of mouse height at least this tall
+KIND.XH_VMOVE = 3     -- mouse moved up / down this far (px): pick the line again by height
+KIND.XH_FAR = 40      -- a traced line this far from the cursor lets go to a clearly nearer one
 function KIND.xh_ago(ticks)
   local s = ticks / 60
   if s < 59.5 then return { "production-plus.xh-ago-s", string.format("%d", math.floor(s + 0.5)) } end
@@ -1559,10 +1902,16 @@ end
 function KIND.xh_place(g, o, vl, at, nq)
   local h = g.xh
   h.fresh = nil
-  if h.hidden then KIND.xh_unlight(g, h) return end
+  if h.hidden then
+    -- away for a moment (between two cells): keep the highlight, so the other lines don't
+    -- brighten and dim again; really away: let it go
+    if game.tick - (h.off_tick or 0) < 3 then h.fresh = true return end
+    KIND.xh_unlight(g, h)
+    return
+  end
   local x0, x1 = gml(g), g.w - KIND.gmr(g)
   local y0, y1 = M_TOP, gh(g) - gmb(g)
-  local px = (h.c - 0.5) * KIND.XCOL
+  local px = KIND.g2d(g, (h.c - 0.5) * KIND.XCOL, nil, h.pi)
   if not (px >= x0 and px <= x1 and g.ymax and g.base) then
     KIND.xh_unlight(g, h)
     KIND.xh_objs_kill(h)
@@ -1581,40 +1930,162 @@ function KIND.xh_place(g, o, vl, at, nq)
     return (va and vb) and (va + (vb - va) * fr) or va or vb, q
   end
   -- which line: nearest the mouse's height at the mouse's column (a picked slot: that one)
-  local ty = h.row and h.row * gh(g)
+  local ty = h.row and select(2, KIND.g2d(g, 0, h.row * gh(g), h.pi))
   local a = g.afit
   local pick = (type(a) == "string" or type(a) == "number") and a or nil
-  local best, bv, bsi, q
+  -- every line's height at the mouse's column, top to bottom, bunched into clusters
+  local q
+  local ls = {}
   for si, desc in ipairs(g.descs) do
     local v, qq = val(si, px)
     q = qq
-    if v then
-      local y = ypx(g, v)
-      local d = (pick and desc.key == pick) and -1e18 or (ty and math.abs(y - ty) or y)
-      if not best or d < best then best, bv, bsi = d, v, si end
-    end
+    if v then ls[#ls + 1] = { si = si, v = v, y = ypx(g, v), key = desc.key } end
   end
-  if not best then
+  table.sort(ls, function(a, b) if a.y ~= b.y then return a.y < b.y end return a.si < b.si end)
+  local clusters, cur = {}, nil
+  for i, l in ipairs(ls) do
+    if not cur or l.y - ls[i - 1].y > KIND.XH_CL then cur = {}; clusters[#clusters + 1] = cur end
+    cur[#cur + 1] = l
+    l.c = cur
+  end
+  -- by the mouse's height; a cluster spreads its lines over slices at least XH_SLICE tall,
+  -- top to bottom, so a small nudge up or down steps through lines bunched together
+  local function by_height()
+    if not ty then return ls[1] end
+    local best, bd
+    for _, c in ipairs(clusters) do
+      local top, bot = c[1].y, c[#c].y
+      local H = math.max(bot - top, #c * KIND.XH_SLICE)
+      local a0 = (top + bot) / 2 - H / 2
+      local d = ty < a0 and a0 - ty or (ty > a0 + H and ty - a0 - H or 0)
+      if not bd or d < bd then
+        best, bd = c[math.max(1, math.min(#c, math.floor((ty - a0) / (H / #c)) + 1))], d
+      end
+    end
+    return best
+  end
+  local chosen
+  -- locked on a line (middle click): only that one, wherever the mouse goes
+  local stp = storage.players and storage.players[h.pi]
+  local lock = stp and stp.gtrace and g.zkey and stp.gtrace[g.zkey]
+  h.locked = nil
+  if lock then
+    -- the line was hidden (no longer on the graph): the lock drops
+    local on = false
+    for _, d in ipairs(g.descs) do if d.key == lock then on = true break end end
+    if not on then stp.gtrace[g.zkey] = nil; lock = nil end
+  end
+  if lock then for _, l in ipairs(ls) do if l.key == lock then chosen = l; h.locked = true end end end
+  -- the line under the mouse, locked or not (a middle click on another line moves the lock there)
+  local near = ls[1] and by_height()
+  h.near_key = near and g.descs[near.si] and g.descs[near.si].key
+  if pick and not chosen then for _, l in ipairs(ls) do if l.key == pick then chosen = l end end end
+  if not chosen and ls[1] then
+    -- moving sideways keeps the line being traced (through crossings and clusters); moving
+    -- up or down picks again by height. It lets go only when the line wandered far from the
+    -- cursor and another is clearly nearer.
+    local held
+    for _, l in ipairs(ls) do if l.si == h.lsi then held = l end end
+    local moved = ty and h.pick_ty and math.abs(ty - h.pick_ty) >= KIND.XH_VMOVE
+    if held and (moved or not ty) then held = nil end
+    if held then
+      local hd = math.abs(held.y - ty)
+      if hd > KIND.XH_FAR then
+        local nb = by_height()
+        if nb and nb ~= held and math.abs(nb.y - ty) < hd - KIND.XH_FAR / 2 then held = nil end
+      end
+    end
+    if held then chosen = held else chosen = by_height(); h.pick_ty = ty end
+  end
+  local bv, bsi = chosen and chosen.v, chosen and chosen.si
+  h.clu = (chosen and #chosen.c > 1) and chosen.c or nil
+  if not chosen then
     KIND.xh_unlight(g, h)
     KIND.xh_objs_kill(h)
     h.sx, h.sy = nil, nil
     return
   end
+  -- snap: a peak or valley of that line within a few pixels of the mouse pulls the crosshair
+  -- onto it (so a pin lands exactly on the high / low)
+  h.snap = nil
+  do
+    local vals = g.vals[bsi]
+    local dx = gdx(g)
+    local q0 = g.base + (qofs + px) / dx
+    local k = math.max(1, math.ceil(KIND.STALL_R / dx))
+    local bestq, bestv, bestd
+    -- every high / low, measured on screen: the highest (lowest) point within a few px each
+    -- side that stands out by a sliver of the height shown. Zooming in (taller) or spreading
+    -- time (wider) shows finer ones, and it catches those too.
+    local nb = math.max(1, math.floor(KIND.SNAP_NB / dx + 0.5))
+    local lo = g.ymin or (g.signed and -(g.ymax or 0) or 0)
+    local prom = ((g.ymax or 0) - lo) * KIND.SNAP_PROM
+    local keep = h.snap_si == bsi and h.snap_q or nil
+    -- a tip is a point higher (lower) than both neighbours, or a flat top (bottom) higher
+    -- (lower) than what's on both sides of it: that one counts at its middle
+    local function same(a, b) return a and b and math.abs(a - b) <= 1e-9 * math.max(1, math.abs(a)) end
+    local seen = {}
+    for qq = math.floor(q0) - k, math.ceil(q0) + k do
+      local v = vals and vals[qq]
+      if v then
+        local a, b = qq, qq
+        local n = 0
+        while n < 400 and same(vals[a - 1], v) do a = a - 1; n = n + 1 end
+        while n < 400 and same(vals[b + 1], v) do b = b + 1; n = n + 1 end
+        if not seen[a] then
+          seen[a] = true
+          local pa, pb = vals[a - 1], vals[b + 1]
+          local wmax, wmin, ok = v, v, pa ~= nil and pb ~= nil
+          if ok then
+            for j = a - nb, b + nb do
+              local w = vals[j]
+              if not w then ok = false break end
+              if w > wmax then wmax = w elseif w < wmin then wmin = w end
+            end
+          end
+          if ok then
+            local peak = v > pa and v > pb and v >= wmax and v - wmin >= prom
+            local valley = not peak and v < pa and v < pb and v <= wmin and wmax - v >= prom
+            if peak or valley then
+              local pos = (a + b) / 2
+              -- on screen, from the cursor's tip: within STALL_R px all round (the tip it's on
+              -- holds by a couple of px, so it doesn't flip between two close ones)
+              local ex, ey = (pos - q0) * dx, ty and (ypx(g, v) - ty) or 0
+              local d = math.sqrt(ex * ex + ey * ey)
+              if keep and math.abs(pos - keep) < 1e-6 then d = d - KIND.STALL_KEEP end
+              if d > KIND.STALL_R then d = nil end
+              if d and (not bestd or d < bestd) then bestq, bestv, bestd, h.snap = pos, v, d, peak and "peak" or "valley" end
+            end
+          end
+        end
+      end
+    end
+    if bestq then
+      local sxp = (bestq - g.base) * dx - qofs
+      if sxp >= x0 and sxp <= x1 then
+        -- the crosshair stalls on the tip while the mouse is near it (a click pins the tip)
+        px, q = sxp, bestq
+        bv = bestv or bv
+        h.snap_q, h.snap_si, h.snap_kind = bestq, bsi, h.snap
+      else
+        h.snap, h.snap_q = nil, nil
+      end
+    else
+      h.snap_q = nil
+    end
+  end
   -- the dot slides: x eases toward the mouse's column and rides the line; switching lines,
   -- its height eases over too
-  local sx = h.sx or px
-  sx = sx + (px - sx) * KIND.XH_EASE
-  if math.abs(px - sx) < 0.3 then sx = px end
-  local lv = val(bsi, sx) or bv
+  -- the dot sits on the cursor's vertical line (no sideways slide); only its height eases to
+  -- the line's value there, so crossing a busy line glides up and down instead of bobbing
+  local sx = px
+  h.was_snap = h.snap
+  local lv = (h.snap and bv) or val(bsi, sx) or bv
   local ly = ypx(g, lv)
   local sy = h.sy or ly
-  if h.lsi ~= bsi or h.ysl then
-    sy = sy + (ly - sy) * KIND.XH_EASE
-    h.ysl = math.abs(ly - sy) >= 0.3 or nil
-    if not h.ysl then sy = ly end
-  else
-    sy = ly
-  end
+  sy = sy + (ly - sy) * KIND.XH_YEASE
+  h.ysl = math.abs(ly - sy) >= 0.3 or nil
+  if not h.ysl then sy = ly end
   h.sx, h.sy, h.lsi, h.q = sx, sy, bsi, q
   if sx ~= px or h.ysl then h.fresh = true end   -- keep sliding next tick
   local desc = g.descs[bsi]
@@ -1637,25 +2108,48 @@ function KIND.xh_place(g, o, vl, at, nq)
   h.dot.color = lc
   local cell = h.cell
   if cell and cell.valid then
-    local key = bsi .. ":" .. math.floor(q * 2)
+    local v = bv
+    if desc.own and g.own_k and g.own_k ~= 0 then v = (v - (g.own_off or 0)) / g.own_k end
+    if desc.neg then v = -v end
+    -- one fixed shape, rewritten only when what it shows changes (a rewrite makes it jump)
+    local vtxt = KIND.xh_value(g, v)
+    local ago = KIND.xh_ago(math.max(0, (nq - q) * (h.tq or 1)))
+    local red = KIND.red_zone_text(g, q, h.tq)
+    local key = bsi .. "|" .. vtxt .. "|" .. ago[1] .. (ago[2] or "") .. (h.snap or "") .. (h.locked and "L" or "")
+      .. (red and ("R" .. math.floor(q + 0.5)) or "")
     if h.tkey ~= key then
       h.tkey = key
-      local v = bv
-      if desc.own and g.own_k and g.own_k ~= 0 then v = (v - (g.own_off or 0)) / g.own_k end
-      if desc.neg then v = -v end
       local spr = icon_sprite({ kind = h.kind }, desc)
       local name = desc.label or KIND.xh_name(spr) or ""
-      cell.tooltip = { "", "[img=" .. spr .. "] ", name, "   [font=default-semibold]", KIND.xh_value(g, v), "[/font]   ",
-        KIND.xh_ago(math.max(0, (nq - q) * (h.tq or 1))) }
+      if h.snap then name = { "", name, h.snap == "peak" and "  [color=0.6,0.9,0.6]▲ peak[/color]" or "  [color=0.95,0.6,0.6]▼ valley[/color]" } end
+      local tip = { "", "[img=" .. spr .. "] ", name, "   [font=default-semibold]", vtxt, "[/font]   ",
+        ago, red and { "", "\n[color=1,0.5,0.55]", red, "[/color]" } or "" }
+      if h.locked then tip = { "", tip, "\n[color=1,0.75,0.35]", { "production-plus.xh-locked" }, "[/color]" } end
+      cell.tooltip = tip
     end
   end
 end
 
+-- Leftovers of the 0.4.6 test builds' compression (dropped): its drawings stayed in saves.
+function KIND.cmp_purge(g)
+  local c = g.cmp
+  g.cmp, g.cmp_hi, g.cmp_on = nil, nil, nil
+  if type(c) ~= "table" then return end
+  local function kill(t) for _, o in pairs(t or {}) do if type(o) == "userdata" or type(o) == "table" then pcall(function() if o.valid then o.destroy() end end) end end end
+  kill(c.objs); kill(c.steps); kill(c.labels)
+  for _, segs in pairs(c.segs or {}) do kill(segs) end
+  for _, sx in ipairs(g.statics or {}) do pcall(function() if sx.obj.valid then sx.obj.visible = true end end) end
+  for _, segs in pairs(g.segs or {}) do for _, o in pairs(segs) do pcall(function() if o.valid then o.visible = true end end) end end
+  for _, o in pairs(g.gaps or {}) do pcall(function() if o.valid then o.visible = true end end) end
+  for _, l in pairs(g.gapx or {}) do for _, o in ipairs(l) do pcall(function() if o.valid then o.visible = true end end) end end
+  g.dirty = true
+end
 local function place_statics(g, o, now_q)
   local vl = world_x(g, o, now_q) - (g.w - KIND.gmr(g)) * PX
   -- scroll in whole graph pixels: a camera at a fraction of a pixel makes the grid,
   -- labels and lines land differently every frame (the graph shimmers)
-  vl = o.x + math.floor((vl - o.x) / PX + 0.5) * PX
+  local sp = PX / (g.sub or 1)   -- one screen pixel
+  vl = o.x + math.floor((vl - o.x) / sp + 0.5) * sp
   local function at(p) return { vl + p[1] * PX, o.y + p[2] * PX } end
   local x1 = g.w - KIND.gmr(g)
   for _, ic in pairs(g.icons or {}) do
@@ -1682,21 +2176,57 @@ local function place_statics(g, o, now_q)
   if g.cam and g.cam.valid then
     g.cam.position = { vl + g.w * PX / 2, o.y + gh(g) * PX / 2 }
   end
+  KIND.clip_left(g, o, now_q)
+  if g.cmp then KIND.cmp_purge(g) end
   if g.xh then KIND.xh_place(g, o, vl, at, now_q) end
   if g.pins and next(g.pins) and g.base and g.ymax and g.pin_pi then KIND.pins_place(g, o, vl, at, now_q, g.pin_pi, g.pin_tq)
-  elseif g.pin_objs then KIND.pins_kill(g) end
+  elseif g.pin_objs then
+    for _, po in pairs(g.pin_objs) do KIND.fade_out(g, po) end   -- the last pins fade away
+    g.pin_objs = nil
+    KIND.pins_kill(g)
+  end
   if g.fit and g.fit.valid then
     g.fit.left_top = { vl + PX, o.y + PX }
     g.fit.right_bottom = { vl + (g.w - 1) * PX, o.y + (gh(g) - 1) * PX }
   end
 end
 
+-- Red-zone graphs (a made and a used line) draw their lines curved between points (cosine
+-- easing, KIND.SMOOTH_S pieces a segment), so where one passes the other reads smoothly.
+KIND.SMOOTH_S = 4
+function KIND.smooth(g) return g.brownout and not g.storms end
+function KIND.cosv(a, b, t) return a + (b - a) * (1 - math.cos(t * math.pi)) / 2 end
+function KIND.segx_kill(g, si, q)
+  local sx = g.segx and g.segx[si]
+  local l = sx and sx[q]
+  if not l then return end
+  for _, o in ipairs(l) do if o.valid then o.destroy() end end
+  sx[q] = nil
+end
 local function draw_segment(g, o, si, q, surface, players)
   local vals = g.vals[si]
   local a, b = vals[q - 1], vals[q]
   if not (a and b) then return end
   local color, width = seg_style(g, si)
   if g.descs[si] and g.descs[si].signcolor then color = PL.sign_color(a, b) end
+  if KIND.smooth(g) and not (g.descs[si] and g.descs[si].dash) then
+    KIND.segx_kill(g, si, q)
+    local S = KIND.SMOOTH_S
+    local xa, xb = world_x(g, o, q - 1), world_x(g, o, q)
+    local px, py = xa, o.y + ypx(g, a) * PX
+    local extra = {}
+    for k = 1, S do
+      local t = k / S
+      local nx, ny = xa + (xb - xa) * t, o.y + ypx(g, KIND.cosv(a, b, t)) * PX
+      local obj = rendering.draw_line { color = color, width = width, from = { px, py }, to = { nx, ny }, surface = surface, players = players }
+      if k == 1 then g.segs[si][q] = obj else extra[#extra + 1] = obj end
+      px, py = nx, ny
+    end
+    g.segx = g.segx or {}
+    g.segx[si] = g.segx[si] or {}
+    g.segx[si][q] = extra
+    return
+  end
   local args = {
     color = color, width = width,
     from = { world_x(g, o, q - 1), o.y + ypx(g, a) * PX },
@@ -1704,7 +2234,10 @@ local function draw_segment(g, o, si, q, surface, players)
     surface = surface, players = players,
   }
   if g.descs[si] and g.descs[si].dash then
-    args.dash_length, args.gap_length, args.dash_offset = 3, 3, (q % 2) * 3
+    -- (lengths in tiles: a few graph pixels; the offset keeps the dashes in step along the line)
+    local per = 6 * PX
+    args.dash_length, args.gap_length = 3 * PX, 3 * PX
+    args.dash_offset = (args.from[1] % per)
     local ok, obj = pcall(rendering.draw_line, args)
     if ok then g.segs[si][q] = obj return end
     args.dash_length, args.gap_length, args.dash_offset = nil, nil, nil
@@ -1736,7 +2269,7 @@ local function window_max(g, qh, own)
   for si, desc in ipairs(g.descs) do
     local vals = g.vals[si]
     if vals and (desc.own or false) == (own or false) then
-      for q = qh - POINTS + 1, qh do
+      for q = qh - (g.xoff or 0) - KIND.vp(g) + 1, qh - (g.xoff or 0) do
         local v = vals[q]
         if v then
           v = math.abs(v)
@@ -1753,7 +2286,7 @@ function PL.window_min(g, qh)
   for si, desc in ipairs(g.descs) do
     local vals = g.vals[si]
     if vals and not desc.own then
-      for q = qh - POINTS + 1, qh do
+      for q = qh - (g.xoff or 0) - KIND.vp(g) + 1, qh - (g.xoff or 0) do
         local v = vals[q]
         if v and (not min or v < min) then min = v end
       end
@@ -1767,6 +2300,22 @@ local function now_q(st)
 end
 
 -- Auto-fit (item slots picked): which lines the axis follows (true: every line, a key: that one).
+-- Zoom follows a line: the average of its last few points (nil if it isn't on the graph).
+function KIND.follow_target(g, qh)
+  if not g.follow then return nil end
+  for si, desc in ipairs(g.descs) do
+    if desc.key == g.follow then
+      local vals, sum, n = g.vals[si], 0, 0
+      if not vals then return nil end
+      for q = qh - (g.xoff or 0) - math.max(3, math.floor(POINTS / 12)) + 1, qh - (g.xoff or 0) do
+        local v = vals[q]
+        if v then sum, n = sum + v, n + 1 end
+      end
+      return n > 0 and sum / n or nil
+    end
+  end
+  return nil
+end
 function KIND.fit_follows(g, desc)
   if desc.own then return false end
   local a = g.afit
@@ -1778,7 +2327,7 @@ function KIND.fit_minmax(g, qh, all)
   for si, desc in ipairs(g.descs) do
     local vals = g.vals[si]
     if vals and (all and not desc.own or not all and KIND.fit_follows(g, desc)) then
-      for q = qh - POINTS + 1, qh do
+      for q = qh - (g.xoff or 0) - KIND.vp(g) + 1, qh - (g.xoff or 0) do
         local v = vals[q]
         if v then
           if not mn or v < mn then mn = v end
@@ -1802,7 +2351,7 @@ function KIND.draw_bands(g, static, x0, x1, y1, surface, players)
       local args = { color = KIND.BAND[i <= 2 and 1 or 2], width = 1, from = P, to = P, surface = surface, players = players,
         dash_length = (i <= 2 and 4 or 2) * PX, gap_length = (i <= 2 and 4 or 5) * PX }
       local ok, line = pcall(rendering.draw_line, args)
-      if ok then static("line", { x0, y }, { x1, y }, line) end
+      if ok then static("line", { x0, y }, { x1, y }, line); g.statics[#g.statics].band = true end
     end
   end
   if g.fitted and g.fitted[1] ~= 0 then
@@ -1815,16 +2364,27 @@ function KIND.draw_bands(g, static, x0, x1, y1, surface, players)
 end
 
 local function full_draw(player, st, slot, g, n)
+  -- keep the old grid aside: if the axis changed it fades out under the new one
+  local old_grid = {}
+  if g.statics then
+    local keep = {}
+    for _, s in ipairs(g.statics) do
+      if s.grid and s.obj.valid then old_grid[#old_grid + 1] = s.obj else keep[#keep + 1] = s end
+    end
+    g.statics = keep
+  end
   destroy_graph_objects(g)
   local o = graph_origin(player.index, slot)
   local surface = graph_surface()
   local players = { player }
   local qh = math.floor(n / GROUP)
-  g.base = qh - (POINTS - 1)
+  g.base = qh - (g.xoff or 0) - (KIND.vp(g) - 1)
+  g.pan_every = nil   -- (spread / scale may have changed how often it has to move)
   g.own_k, g.own_off = 1, 0
-  compute_vals(st, g, qh - POINTS + 1, qh, n)
+  if not (g.frz_n and g.vals and next(g.vals)) then compute_vals(st, g, qh - POINTS + 1, qh, n) end
 
   local raw = window_max(g, qh)
+  local rawd = raw   -- the data alone (zoom works from this, not from a far-off ceiling line)
   if g.ceil and g.ceil > raw then raw = g.ceil / 1.12 end   -- a ceiling line (capacity) stays inside
   local steps = 6
   local step = nice_step(raw * 1.25 / (g.signed and steps / 2 or steps))
@@ -1853,17 +2413,62 @@ local function full_draw(player, st, slot, g, n)
     if mn then g.bands = { mn, mx } elseif z > 1 then mn, mx = KIND.fit_minmax(g, qh, true) end
     if mn then
       if z > 1 and raw > 0 then
-        local r2 = raw / z
+        local ft = KIND.follow_target(g, qh)
+        -- what must stay in view: the picked lines' high and low (the dashed lines), else the
+        -- followed line's own high and low over the view
+        local kmn, kmx
+        if g.bands then kmn, kmx = mn, mx
+        elseif ft then
+          for si, d in ipairs(g.descs) do
+            if d.key == g.follow and g.vals[si] then
+              for q = qh - (g.xoff or 0) - KIND.vp(g) + 1, qh - (g.xoff or 0) do
+                local v = g.vals[si][q]
+                if v then
+                  if not kmn or v < kmn then kmn = v end
+                  if not kmx or v > kmx then kmx = v end
+                end
+              end
+            end
+          end
+        end
+        if g.frz_n then kmn, kmx = nil, nil end   -- paused: zoom in as far as you like (past the dashed lines)
+        local r2 = math.max(rawd, 1e-9) / z
+        -- zoomed in further than the high-to-low fits: show just enough to fit it
         local s2 = nice_step(r2 * 1.25 / (g.signed and steps / 2 or steps))
         local c2 = math.max(1, math.ceil(r2 * 1.25 / s2))
         local hgt = c2 * s2
         local mid = (mn + mx) / 2
         local base = math.floor((mid - hgt / 2) / s2 + 0.5) * s2
-        -- zoomed with the wheel: the value that was under the cursor stays where the cursor is
+        -- following a line (wheel over it, or picked in the column): centred on where it is now
         local an = g.anchor
-        if an and an.v then
+        g.ygsnap = nil
+        if ft or g.bands then
+          local q = s2 / 4
+          base = math.floor(((ft or mid) - hgt / 2) / q + 0.5) * q
+          -- stay put while the line is comfortably inside (a new spot only when it drifts toward
+          -- an edge): otherwise the target shifts on every redraw and the glide never settles
+          local fb = g.fit_base
+          local c = ft or mid
+          if fb and g.fit_hgt == hgt and c > fb + hgt * 0.25 and c < fb + hgt * 0.75
+            and (not kmn or (kmn >= fb and kmx <= fb + hgt) or (kmx - kmn) * 1.1 > hgt) then
+            base = fb
+          end
+          if kmn and (kmx - kmn) * 1.1 <= hgt then
+            -- ...but never so far that its high or low leaves the view (while they fit; zoomed
+            -- in past them, it just follows the line)
+            local m = hgt * 0.05
+            local lo_ok, hi_ok = kmx + m - hgt, kmn - m   -- base must be within [lo_ok, hi_ok]
+            if base > hi_ok then base = math.floor(hi_ok / q) * q end
+            if base < lo_ok then base = math.ceil(lo_ok / q) * q end
+          end
+          g.ygsnap = true   -- labels stay on round steps; the grid slides
+          if ft then g.pan = nil end
+          if g.fit_base and math.abs(g.fit_base - base) > q * 0.5 then g.yglide = true end   -- it moved: glide after it
+          g.fit_base, g.fit_hgt = base, hgt
+        elseif an and an.v then
+          -- zoomed with the wheel off any line: the value under the cursor stays where it is
           local q = s2 / 4   -- a quarter grid step: close to the cursor, labels still round
-          base = math.floor((an.v - an.f * hgt) / q + 0.5) * q
+          base = an.free and (an.v - an.f * hgt) or math.floor((an.v - an.f * hgt) / q + 0.5) * q
         end
         local ymin = base + (g.pan or 0) * s2
         -- ↑ / ↓ stop at the edges of the full graph (extra presses don't pile up)
@@ -1871,7 +2476,7 @@ local function full_draw(player, st, slot, g, n)
         local bottom = (g.signed and math.min(-(g.yfull or g.ymax), mn)) or math.min(0, mn)
         if ymin + hgt > top then ymin = math.ceil((top - hgt) / s2) * s2 end
         if ymin < bottom then ymin = math.floor(bottom / s2) * s2 end
-        if g.pan then g.pan = math.floor((ymin - base) / s2 + 0.5) end
+        if g.pan then g.pan = math.floor((ymin - base) / s2 * 4 + 0.5) / 4 end
         g.ymin, g.ymax = ymin, ymin + hgt
         g.fitted = { g.ymin, g.ymax }
         step, count = s2, c2
@@ -1880,7 +2485,7 @@ local function full_draw(player, st, slot, g, n)
   end
   if z > 1 and not g.range and not g.yfix and not g.fitted and raw > 0 then
     -- zoomed in: the axis covers 1/z of the data; lines past it are cut flat at the edge
-    local r2 = raw / z
+    local r2 = math.max(rawd, 1e-9) / z
     step = nice_step(r2 * 1.25 / (g.signed and steps / 2 or steps))
     count = math.max(1, math.ceil(r2 * 1.25 / step))
     g.ymax = step * count
@@ -1902,6 +2507,30 @@ local function full_draw(player, st, slot, g, n)
     -- a fixed axis (0..100%)
     step, count = g.yfix / 4, 4
     g.ymin, g.ymax, g.yfull = nil, g.yfix, nil
+  end
+  -- Zoom, Shift + wheel and following glide: the height shown eases toward where the axis
+  -- should be (a share of the way each tick) instead of jumping there.
+  local gbase = g.ymin or 0   -- the grid's own start (labels stay on its steps)
+  if step > 0 and math.abs(gbase / step - math.floor(gbase / step + 0.5)) > 1e-6 and ((g.anchor and g.anchor.free) or (g.pan and g.pan % 1 ~= 0) or g.ygsnap) then
+    gbase = math.floor(gbase / step) * step   -- a free view: labels on round steps, the grid slides
+    g.ygfree = true
+  else
+    g.ygfree = nil
+  end
+  local tlo, thi = g.ymin or (g.signed and -g.ymax or 0), g.ymax
+  local ys = g.yshow
+  g.yglided = g.yglide   -- (this draw is part of a glide: no grid crossfade)
+  if g.yglide and ys and thi > tlo then
+    local span = thi - tlo
+    local nlo, nhi = ys[1] + (tlo - ys[1]) * 0.35, ys[2] + (thi - ys[2]) * 0.35
+    if math.abs(nlo - tlo) < span * 0.004 and math.abs(nhi - thi) < span * 0.004 then
+      nlo, nhi, g.yglide = tlo, thi, nil
+    else
+      g.ymin, g.ymax = nlo, nhi
+    end
+    g.yshow = { nlo, nhi }
+  else
+    g.yshow, g.yglide = { tlo, thi }, nil
   end
   -- a line on its own scale (no axis): fit its window to 80% of the height
   local own = window_max(g, qh, true)
@@ -1932,16 +2561,46 @@ local function full_draw(player, st, slot, g, n)
     static("rect", { x0, yz }, { x1, y1 },
       rendering.draw_rectangle { color = { r = 0.08, g = 0.02, b = 0.02, a = 0.35 }, filled = true, left_top = P, right_bottom = P, surface = surface, players = players })
   end
-  for i = lo, count do
-    local v = (g.ymin or 0) + i * step
+  local grid_from = #g.statics + 1
+  -- grid lines on the axis's steps, only those inside the height shown (mid-glide that is
+  -- more or fewer than usual; very many are thinned)
+  local dlo = g.ymin or (g.signed and -g.ymax or 0)
+  local i0, i1 = math.ceil((dlo - gbase) / step - 1e-6), math.floor((g.ymax - gbase) / step + 1e-6)
+  if not (g.yglide or g.ygfree) then i0, i1 = lo, count end
+  local stride = math.max(1, math.ceil((i1 - i0) / 40))
+  for i = i0, i1, stride do
+    local v = gbase + i * step
     local y = ypx(g, v)
     static("line", { x0, y }, { x1, y },
       rendering.draw_line { color = (g.signed and math.abs(v) < step * 0.01) and CLR.ZERO or CLR.GRID, width = (g.signed and math.abs(v) < step * 0.01) and 2 or 1, from = P, to = P, surface = surface, players = players })
     static("text", { x0 - 4, y }, nil,
-      rendering.draw_text { text = g.unit == "W" and fmt_power(v)
+      rendering.draw_text { text = g.unit == "W" and KIND.fmt_w(v, step)
         or (((g.range or g.fitted) and step < 1000 and math.abs(v) >= 1000) and ((v < 0 and "-" or "") .. (commas(math.floor(math.abs(v) + 0.5)):gsub("%.%d$", ""))))   -- fitted: "1,550" not two "1.6k"
         or (axis_label(v) .. (g.unit == "%" and "%" or (g.rate and "/m" or ""))), color = CLR.LABEL, target = P, alignment = "right", vertical_alignment = "middle", scale = 0.8, surface = surface, players = players })
   end
+
+  -- the axis changed (a refit, not a stretch or glide): old labels fade out, new ones fade in
+  local new_grid = {}
+  for i = grid_from, #g.statics do g.statics[i].grid = true; new_grid[#new_grid + 1] = g.statics[i].obj end
+  local yk = (g.ymin or 0) .. ":" .. g.ymax
+  if #old_grid > 0 and g.prev_yk and g.prev_yk ~= yk and not (g.vspan or g.st_to or g.pan_left or g.yglided)
+    and not (g.range or g.no_x) and game.tick - (g.xf_t or -1e9) >= 60 then
+    g.xf_t = game.tick
+    -- (the old grid stays where it was on screen while it fades)
+    KIND.fade_out(g, old_grid)
+    KIND.fade_in(g, new_grid)
+  else
+    for _, ob in ipairs(old_grid) do if ob.valid then ob.destroy() end end
+  end
+  g.prev_yk, g.yglided = yk, nil
+  -- the time scale changed: a quick zoom "whoosh"
+  local tq = tps(st) * GROUP
+  st.gtq = st.gtq or {}
+  local tk = g.zkey or (g.panel .. "#" .. slot)
+  if st.gtq[tk] and st.gtq[tk] ~= tq and g.cam and g.cam.valid then
+    g.wh, g.anim = { t = game.tick, z = (g.wh and g.wh.z) or g.cam.zoom }, true
+  end
+  st.gtq[tk] = tq
 
   for _, sv in ipairs(g.stages or {}) do
     if sv.v > 0 and sv.v <= g.ymax then
@@ -1956,16 +2615,17 @@ local function full_draw(player, st, slot, g, n)
   end
 
   local scale = SCALE_BY_KEY[graph_key(st)]
-  local axis = scale.axis or 1000
+  local axis = (scale.axis or 1000) / (g.xz or 1)
   for i = 0, 10 do
     local x = x0 + (x1 - x0) * i / 10
     static("line", { x, y0 }, { x, y1 },
       rendering.draw_line { color = CLR.GRID, width = 1, from = P, to = P, surface = surface, players = players })
     if not g.no_x then
-      local t = axis * (1 - i / 10)
+      local t = axis * (1 - i / 10) + axis * (g.xoff or 0) / KIND.vp(g)
       local txt = (t == math.floor(t)) and string.format("%d", t) or string.format("%.1f", t)
       static("text", { x, y1 + 4 }, nil,
         rendering.draw_text { text = txt, color = CLR.LABEL, target = P, alignment = "center", vertical_alignment = "top", scale = 0.8, surface = surface, players = players })
+      g.statics[#g.statics].xl = true
     end
   end
 
@@ -1973,16 +2633,17 @@ local function full_draw(player, st, slot, g, n)
 
   for si in ipairs(g.descs) do
     g.segs[si] = {}
-    for q = qh - POINTS + 2, qh do draw_segment(g, o, si, q, surface, players) end
+    for q = qh - (g.xoff or 0) - KIND.vp(g) + 2 - (g.pan_left and 1 or 0), qh - (g.xoff or 0) do draw_segment(g, o, si, q, surface, players) end
   end
   create_icons(st, g, surface, players)
   layout_icons(g, o, qh)
+  KIND.lines_settled(g)
   if g.attacks then PL.draw_marks(st, g, o, qh, surface, players) end
   if g.brownout then PL.pw_brownout(g, o, qh, surface, players) end
   g.head = n
   g.qhead = qh
   g.dirty = false
-  place_statics(g, o, now_q(st))
+  place_statics(g, o, KIND.cam_q(g, now_q(st)))
 end
 
 local function incremental_draw(player, st, slot, g, n)
@@ -1990,7 +2651,7 @@ local function incremental_draw(player, st, slot, g, n)
   if qh - g.base > 3000 then return full_draw(player, st, slot, g, n) end
   local o = graph_origin(player.index, slot)
   -- the point for the previous head's group may have changed too
-  local start = math.max(g.qhead, qh - POINTS + 1)
+  local start = math.max(g.qhead, qh - KIND.vp(g) + 1)
   compute_vals(st, g, start, qh, n)
 
   -- growth: only the new values can push past the axis; shrink: full scan every 15th update
@@ -2004,7 +2665,7 @@ local function incremental_draw(player, st, slot, g, n)
         local v = vals[q]
         if v then
           if ft then
-            if KIND.fit_follows(g, desc) and (v > ft[2] or v < ft[1]) then grew = true end
+            if (KIND.fit_follows(g, desc) or desc.key == g.follow) and (v > ft[2] or v < ft[1]) then grew = true end
           elseif math.abs(v) > lim or (g.range and g.ymin and v < g.ymin) then
             grew = true
           end
@@ -2012,27 +2673,33 @@ local function incremental_draw(player, st, slot, g, n)
       end
     end
   end
+  if not grew and g.follow and g.fitted and (g.zoom or 1) > 1 then
+    local t = KIND.follow_target(g, qh)
+    local f1, f2 = g.fitted[1], g.fitted[2]
+    if t and math.abs(t - (f1 + f2) / 2) > (f2 - f1) * 0.3 then grew = true end
+  end
   if grew then return full_draw(player, st, slot, g, n) end
   g.upd = (g.upd or 0) + 1
   if g.upd % 15 == 0 and (g.range or g.fitted or window_max(g, qh) < (g.yfull or g.ymax) * 0.25) then return full_draw(player, st, slot, g, n) end
 
   local surface = graph_surface()
   local players = { player }
-  local first_visible = qh - POINTS + 2
+  local first_visible = qh - (g.xoff or 0) - KIND.vp(g) + 2
   for si in ipairs(g.descs) do
     local segs, vals = g.segs[si], g.vals[si]
-    for q = g.qhead - POINTS - 1, first_visible - 1 do
+    for q = g.qhead - math.max(POINTS, KIND.vp(g)) - 1, first_visible - 1 do
       local obj = segs[q]
       if obj then
         if obj.valid then obj.destroy() end
         segs[q] = nil
       end
-      if q < first_visible - 1 then vals[q] = nil end
+      KIND.segx_kill(g, si, q)
+      if q < qh - POINTS then vals[q] = nil end
     end
-    for q = math.max(start, first_visible), qh do
+    for q = math.max(start - (g.xoff or 0), first_visible), qh - (g.xoff or 0) do
       local obj = segs[q]
       local a, b = vals[q - 1], vals[q]
-      if obj and obj.valid and a and b then
+      if obj and obj.valid and a and b and not KIND.smooth(g) then
         -- move the existing segment instead of recreating it
         obj.from = { world_x(g, o, q - 1), o.y + ypx(g, a) * PX }
         obj.to = { world_x(g, o, q), o.y + ypx(g, b) * PX }
@@ -2055,7 +2722,8 @@ end
 local function apply_hover(st, key)
   st.hover = key
   for _, g in pairs(st.graphs) do
-    if g.hover ~= key then
+    if g.xh and g.xh.lit then g.xh.was = key or false   -- (the crosshair holds it; back after)
+    elseif g.hover ~= key then
       g.hover = key
       for si, segs in pairs(g.segs or {}) do
         local color, width = seg_style(g, si)
@@ -2085,12 +2753,46 @@ local function needs_full_read(st, desc, n)
 end
 
 local function graph_tick(player, st, force)
+  if not force then
+    KIND.keys_tick(player, st)
+    for _, g in pairs(st.graphs or {}) do
+      if g.step_req then
+        g.step_req, g.step_done = nil, true
+        if KIND.step_up and KIND.step_up(player, st, g) then return end
+      end
+    end
+  end
   if force == "open" then
     -- the list just did its full read this tick: draw empty graphs, load history from the next tick
     for _, g in pairs(st.graphs) do g.dirty = true end
     return
   end
   local n = math.floor(game.tick / tps(st))
+  -- every tick (not just on new samples): Alt+wheel glides and Ctrl+wheel stretches
+  if not storage.pp_ov_purged then KIND.ov_purge() end
+  if st.fc then KIND.FC.tick(player, st) end
+  if st.gov and game.tick % 6 == 0 then KIND.ovw_front(player) end
+  for slot, g in pairs(st.graphs) do
+    if st.gov and st.gov == g.zkey and player.gui.screen[KIND.OVW] then
+      if not g.ov or game.tick - g.ov.t >= 60 then KIND.ov_build(st, g, player.index) else KIND.ov_box(st, g) end
+    elseif g.ov then KIND.ov_kill(g) end
+    if g.yglide then g.dirty = true end
+    if g.anim then KIND.anim_step(g) end
+    if g.st_to then KIND.stretch_step(st, g) end
+    if g.pan_left then
+      -- ease the view toward the target, a fraction of a point at a time
+      local step = g.pan_left * 0.3
+      if math.abs(g.pan_left) < 0.06 then step = g.pan_left end
+      g.pan_left = g.pan_left - step
+      local F = KIND.view_r(g) + step
+      local top = math.max(0, POINTS - KIND.vp(g))
+      if F <= 0 or F >= top then F, g.pan_left = math.max(0, math.min(top, F)), nil end
+      if g.pan_left and math.abs(g.pan_left) < 1e-3 then g.pan_left = nil end
+      if not g.pan_left then F = math.floor(F + 0.5) end   -- settle on a whole point
+      KIND.set_view_r(st, g, F)
+      if not g.pan_left then g.dirty = true end   -- redraw without the glide's extra edge
+    end
+  end
   local any_dirty = false
   for _, g in pairs(st.graphs) do if g.dirty then any_dirty = true end end
 
@@ -2111,13 +2813,40 @@ local function graph_tick(player, st, force)
       end
     end
     for slot, g in pairs(st.graphs) do
+      -- Follow pins: the view holds still on the pins (like Pause) while the game runs on
+      local has_pins = g.pins and next(g.pins) ~= nil
+      if g.fp_lock and not (has_pins and not g.fp_off) then
+        -- pins gone (or Follow pins off): back to now
+        g.pause_q, g.pause_nq, g.pause_off, g.fp_lock = nil, nil, nil, nil
+        g.xoff, g.dirty, g.xsub, g.pan_left = nil, true, nil, nil
+        if st.gxoff and g.xkey then st.gxoff[g.xkey] = nil end
+      elseif has_pins and not g.fp_off and not g.pause_q and not g.frz_n and g.base then
+        if (g.xz or 1) <= 1.01 then KIND.fit_pins(st, g) end   -- room to hold: spread first
+        g.pause_q = math.floor(n / GROUP)
+        g.pause_nq = now_q(st)
+        g.pause_off = g.xoff or 0
+        g.fp_lock = true
+      end
+      if g.pause_q then
+        local qn = math.floor(n / GROUP)
+        local maxoff = POINTS - KIND.vp(g)
+        local want = (g.pause_off or 0) + qn - g.pause_q
+        -- held as far back as this scale reaches: stays at the oldest data (pins slide off on their own)
+        local off = math.max(0, math.min(maxoff, want))
+        if off ~= g.xoff then
+          g.xoff = off
+          if off % 10 == 0 then g.dirty = true end   -- time labels catch up now and then
+        end
+      end
       if g.cam and g.cam.valid then
         local ready = true
         for _, desc in ipairs(g.descs) do
           if not done[desc.bkey] then ready = false break end
         end
         if ready then
-          if g.dirty or not g.head or n < g.head then
+          if g.frz_n then
+            if g.dirty then full_draw(player, st, slot, g, g.frz_n) end   -- paused: the snapshot only
+          elseif g.dirty or not g.head or n < g.head then
             full_draw(player, st, slot, g, n)
           elseif n > g.head then
             incremental_draw(player, st, slot, g, n)
@@ -2130,14 +2859,17 @@ local function graph_tick(player, st, force)
   -- glide: move only when the graph has shifted by about a pixel
   local nq
   for slot, g in pairs(st.graphs) do
+    if g.base and g.cam and g.cam.valid then KIND.tip_step(st, g, player.index, slot) end
     if g.base and g.cam and g.cam.valid then
       if not g.pan_every then
+        -- move once per screen pixel (a graph pixel is ~2 screen pixels at 200% UI)
         local ticks_per_point = tps(st) * GROUP
-        g.pan_every = math.max(2, math.min(120, math.floor(ticks_per_point / gdx(g))))
+        g.sub = math.max(1, math.floor(3 * ((g.cam and g.cam.zoom) or 0.34) + 0.5))
+        g.pan_every = math.max(1, math.min(120, math.floor(ticks_per_point / (gdx(g) * g.sub))))
       end
-      if force or (game.tick + slot) % g.pan_every == 0 or (g.xh and g.xh.fresh) then
+      if force or g.pan_left or g.pin_pop or (game.tick + slot) % g.pan_every == 0 or (g.xh and g.xh.fresh) then
         nq = nq or now_q(st)
-        place_statics(g, graph_origin(player.index, slot), nq)
+        place_statics(g, graph_origin(player.index, slot), KIND.cam_q(g, nq))
       end
     end
   end
@@ -2162,7 +2894,7 @@ local function set_series(st, slot, panel, rows_graphed)
   local sig = table.concat(parts, ",")
   if sig ~= g.sig then
     g.descs, g.sig, g.dirty, g.panel = descs, sig, true, panel
-    g.hover = st.hover
+    if g.xh and g.xh.lit then g.xh.was = st.hover or false else g.hover = st.hover end
   end
 end
 
@@ -2199,7 +2931,7 @@ local function set_window_mode(player, st, m)
 end
 
 -- Graph scale: starts at 100%, adjusted in 5% steps, remembered per player.
-local GS = { MIN = 50, MAX = 300, STEP = 5, DEF = 65 }
+local GS = { MIN = 50, MAX = 300, STEP = 1, BIG = 5, DEF = 65 }
 
 local function graph_scale(player, st)
   local v = st.gscale or read_setting(player, "pp-graph-scale")
@@ -2304,7 +3036,7 @@ local function panel_header(parent, st, panel, title, no_flip)
 end
 
 -- Graph zoom (+ / −): steps, and graphs that don't get it (fixed or fitted axes).
-KIND.ZOOMS = { 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128 }
+KIND.ZOOMS = { 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 256, 512 }
 KIND.NO_ZOOM = { evolution = true, pwres = true }
 function KIND.zkey(st, panel, slot, header)
   if header then return (st.kind or "items") .. "|c|" .. panel end
@@ -2327,6 +3059,33 @@ function KIND.zoom_buttons(parent, st, zk, side, short)
   rs.enabled = false   -- lit by refresh while lines are selected
   st.gz_rs = st.gz_rs or {}
   st.gz_rs[zk] = rs
+  -- Compress: pins compress the time axis once they reach the mark (on unless switched off)
+  local on = (st.gcmp_on and st.gcmp_on[zk]) == true   -- Step up: off unless switched on
+  local spr
+  for _, sp in ipairs({ "utility/collapse", "utility/shrink", "utility/expand" }) do
+    if not spr and helpers.is_valid_sprite_path(sp) then spr = sp end
+  end
+  local cb = fl.add { type = "sprite-button", style = side and "mini_button" or "tool_button", sprite = spr,
+    tags = { pp = "gcmp", zk = zk }, tooltip = { "production-plus.gcmp-tip", { on and "production-plus.on" or "production-plus.off" } } }
+  cb.style.width, cb.style.height = sz, sz
+  cb.style.padding = side and 2 or 4
+  pcall(function() cb.toggled = on end)
+  st.gz_px = st.gz_px or {}
+  local fp_on = not (st.gfp_off and st.gfp_off[zk])
+  local function sb(sprites, tag, tip, toggled)
+    local sp
+    for _, x in ipairs(sprites) do if not sp and helpers.is_valid_sprite_path(x) then sp = x end end
+    local b = fl.add { type = "sprite-button", style = side and "mini_button" or "tool_button", sprite = sp, tags = { pp = tag, zk = zk }, tooltip = tip }
+    b.style.width, b.style.height = sz, sz
+    b.style.padding = side and 2 or 4
+    pcall(function() b.toggled = toggled end)
+    return b
+  end
+  local fb = sb({ "utility/center", "utility/search_icon", "utility/search" }, "gfpins",
+    { "production-plus.gfp-tip", { fp_on and "production-plus.on" or "production-plus.off" } }, fp_on)
+  local pb = sb({ "utility/pause", "utility/stop", "utility/close_black" }, "gpause", { "production-plus.gpause-tip" }, false)
+  local ob = sb({ "utility/map", "utility/show_minimap", "utility/expand" }, "gov", { "production-plus.gov-tip" }, st.gov == zk)
+  st.gz_px[zk] = { fp = fb, pause = pb, ov = ob }
 end
 
 -- The (i) after the line slots under a graph: how zoom and the slots work.
@@ -2342,10 +3101,11 @@ end
 
 -- Wheel over a graph: zoom in / out toward the cursor (Shift: move up / down). Returns true when a
 -- graph took it.
-KIND.BANDS = 10
+KIND.BANDS = 40   -- (at most: rows stay at least 3 px)
 function KIND.graph_wheel(e, d, pan)
   local player = game.get_player(e.player_index)
   local st = player and get_state(e.player_index)
+  if st and st.ov_grab then KIND.ovw_wheel(player, st, d, pan and "shift" or nil) return true end
   local zk = st and st.ghover
   if not zk then return false end
   local g
@@ -2363,17 +3123,45 @@ function KIND.graph_wheel(e, d, pan)
     if (dot or st.gbandf) and g.ymax then
       local H = gh(g)
       -- toward the crosshair's dot (the line under the cursor), else the cursor's height
-      local ypix = dot or st.gbandf * H
+      local ypix = dot or select(2, KIND.g2d(g, 0, st.gbandf * H, player.index))
       local y0, y1 = M_TOP, H - gmb(g)
       local f = math.max(0, math.min(1, (y1 - ypix) / (y1 - y0)))
       local lo = g.ymin or (g.signed and -g.ymax or 0)
       anchor = { v = lo + f * (g.ymax - lo), f = f }
+    end
+    local fk = dot and h.lsi and g.descs[h.lsi] and g.descs[h.lsi].key
+    if d < 0 and st.gfollow and st.gfollow[zk] then anchor = nil end
+    if d > 0 and fk then
+      KIND.set_follow(st, zk, fk)
+      anchor = nil
     end
     KIND.zoom_click(player, st, zk, d, false, anchor)
     if (st.gzoom and st.gzoom[zk] or 1) <= 1 then KIND.zoom_click(player, st, zk, -1, true) end
   end
   if player.gui.screen[WINDOW] then graph_tick(player, st, true) end
   return true
+end
+
+-- Middle click over a graph: the crosshair locks onto the line it's on (only that line is
+-- traced, wherever the mouse goes); again to let go.
+function KIND.trace_lock(e)
+  local player = game.get_player(e.player_index)
+  local st = player and get_state(e.player_index)
+  local zk = st and st.ghover
+  if not zk then return end
+  for _, g in pairs(KIND.all_graphs(st)) do
+    if g.zkey == zk and g.xh and g.cam and g.cam.valid then
+      local h = g.xh
+      local key = h.near_key
+      if not key then local d = h.lsi and g.descs[h.lsi]; key = d and d.key end
+      st.gtrace = st.gtrace or {}
+      -- on the locked line: let go; on another line: the lock moves to it
+      if st.gtrace[zk] and (not key or st.gtrace[zk] == key) then st.gtrace[zk] = nil
+      elseif key then st.gtrace[zk] = key end
+      h.tkey, h.fresh, h.pick_ty = nil, true, nil
+    end
+  end
+  if player.gui.screen[WINDOW] then graph_tick(player, st, true) end
 end
 
 -- A click on a zoomed graph: the spot clicked (its strip) moves to the middle of the view.
@@ -2424,16 +3212,53 @@ end
 
 -- ↑ / ↓ clicked: move the zoomed window a grid step (Shift: five).
 function KIND.pan_click(player, st, zk, d, shift)
+  if st.gfollow and st.gfollow[zk] then
+    local an
+    for _, g in pairs(KIND.all_graphs(st)) do
+      if g.zkey == zk and g.ymax then an = { v = ((g.ymin or 0) + g.ymax) / 2, f = 0.5 } end
+    end
+    KIND.set_follow(st, zk, nil)
+    st.ganchor = st.ganchor or {}
+    st.ganchor[zk] = an
+    for _, g in pairs(KIND.all_graphs(st)) do if g.zkey == zk then g.anchor, g.pan = an, nil end end
+    if st.gpan then st.gpan[zk] = nil end
+  end
   st.gpan = st.gpan or {}
   local base = st.gpan[zk] or 0
   for _, g in pairs(KIND.all_graphs(st)) do if g.zkey == zk then base = g.pan or 0 end end   -- as the graph kept it (clamped)
-  local p = base + d * (shift and 5 or 1)
+  local p = base + d * (shift and 1.25 or 0.25)   -- quarter grid steps (it glides there)
   for _, g in pairs(KIND.all_graphs(st)) do
-    if g.zkey == zk then g.pan, g.dirty = p, true end
+    if g.zkey == zk then g.pan, g.dirty, g.yglide = p, true, true end
   end
   st.gpan[zk] = p ~= 0 and p or nil
 end
 
+-- The line a zoomed graph follows (nil: none), kept per graph key.
+function KIND.set_follow(st, zk, key)
+  st.gfollow = st.gfollow or {}
+  st.gfollow[zk] = key
+  for _, g in pairs(KIND.all_graphs(st)) do if g.zkey == zk then g.follow, g.dirty, g.yglide = key, true, true end end
+end
+-- An item picked in a column: its graph zooms in on its line and follows it.
+function KIND.follow_pick(player, st, panel, key, all)
+  for _, g in pairs(KIND.all_graphs(st)) do
+    if g.zkey and (all or g.panel == panel) then
+      KIND.set_follow(st, g.zkey, key)
+      if (st.gzoom and st.gzoom[g.zkey] or 1) < 2 then
+        KIND.zoom_click(player, st, g.zkey, 2, false, nil)
+      end
+    end
+  end
+end
+-- A pick let go: its graph stops following it and zooms back out.
+function KIND.unfollow_pick(player, st, panel, key, all)
+  for _, g in pairs(KIND.all_graphs(st)) do
+    if g.zkey and (all or g.panel == panel) and st.gfollow and st.gfollow[g.zkey] == key then
+      KIND.set_follow(st, g.zkey, nil)
+      KIND.zoom_click(player, st, g.zkey, -1, true)
+    end
+  end
+end
 -- + / − clicked: step the zoom (Shift: all the way), redraw every graph with that key.
 function KIND.zoom_click(player, st, zk, d, shift, anchor)
   st.ganchor = st.ganchor or {}
@@ -2447,9 +3272,9 @@ function KIND.zoom_click(player, st, zk, d, shift, anchor)
   local z = KIND.ZOOMS[i]
   st.gzoom[zk] = z > 1 and z or nil
   st.gpan = st.gpan or {}
-  if z == 1 then st.gpan[zk] = nil end
+  if z == 1 then st.gpan[zk] = nil; if st.gfollow and st.gfollow[zk] then KIND.set_follow(st, zk, nil) end end
   for _, g in pairs(KIND.all_graphs(st)) do
-    if g.zkey == zk then g.zoom, g.dirty = z, true; if z == 1 then g.pan = nil end end
+    if g.zkey == zk then g.zoom, g.dirty, g.yglide = z, true, true; if z == 1 then g.pan = nil end end
   end
   for _, b in ipairs(st.gz_pan and st.gz_pan[zk] or {}) do if b.valid then b.visible = z > 1 end end
   KIND.zlabel(st, zk)
@@ -2470,7 +3295,7 @@ local function add_camera(parent, player, st, slot, panel, width, height, mb, he
   local o = graph_origin(player.index, slot)
   local old = st.graphs[slot]
   if old and old.fit and old.fit.valid then old.fit.destroy() end
-  if old then KIND.xh_kill(old); KIND.pins_kill(old) end
+  if old then KIND.xh_kill(old); KIND.pins_kill(old); KIND.fade_kill(old); KIND.ov_kill(old) end
   local cam = parent.add {
     type = "camera", name = "pp_cam_" .. slot,
     position = { o.x + width * PX / 2, o.y + height * PX / 2 },
@@ -2504,9 +3329,26 @@ local function add_camera(parent, player, st, slot, panel, width, height, mb, he
   st.graphs[slot] = { cam = cam, w = width, panel = panel, signed = (panel == "net"), descs = {}, dirty = true,
     statics = {}, segs = {}, vals = {}, h = (height ~= GRAPH_H) and height or nil, mb = mb,
     zkey = zk or nil, zoom = zk and st.gzoom and st.gzoom[zk] or nil, pan = zk and st.gpan and st.gpan[zk] or nil,
+    follow = zk and st.gfollow and st.gfollow[zk] or nil,
+    cmp_off = not (st.gcmp_on and st.gcmp_on[xk or zk or ""]) or nil,
+    fp_off = (st.gfp_off and st.gfp_off[xk or zk or ""]) or nil,
+    xz = (st.gxz and st.gxz[xk]) or nil,
+    xoff = (st.gxoff and st.gxoff[xk]) or nil,
     anchor = zk and st.ganchor and st.ganchor[zk] or nil, mark = st.gmark and st.gmark[xk] or nil, xkey = xk,
     pin_pi = player.index, pin_tq = tps(st) * GROUP, skind = st.kind }
-  KIND.set_sel(st.graphs[slot], KIND.gsel(st, panel))
+  -- a graph rebuilt in place (the Table view redoes its graph often): it keeps being held,
+  -- followed or gliding where the old one was
+  local ng = st.graphs[slot]
+  if old and old.xkey == xk then
+    for _, k in ipairs({ "pause_q", "pause_nq", "pause_off", "fp_lock", "fp_scale", "xsub", "pan_left",
+      "st_from", "st_to", "st_t0", "st_f", "st_T", "vspan", "yshow", "prev_yk", "pvis", "step_done" }) do
+      ng[k] = old[k]
+    end
+    if old.pause_q then ng.xoff = old.xoff end
+    if old.frz_n then ng.frz_n, ng.frz_nq, ng.vals = old.frz_n, old.frz_nq, old.vals end
+    if old.st_to then ng.xz = old.xz end
+  end
+  KIND.set_sel(ng, KIND.gsel(st, panel))
   if zk and not header then KIND.zoom_buttons(parent, st, zk, true, height < 132) end
   if st.settings_open then add_fit(player, st.graphs[slot]) end
   return cam
@@ -2721,7 +3563,7 @@ function KIND.t_focus(player, st, slot, r)
     local bkey = r.merged and (r.name .. "|merged") or r.key
     g.descs = {
       { bkey = bkey, key = r.key .. "|p", name = r.name, quality = r.quality, merged = r.merged, field = 1, color = { r = 0.2, g = 0.55, b = 1 } },
-      { bkey = bkey, key = r.key .. "|c", name = r.name, quality = r.quality, merged = r.merged, field = 2, color = { r = 1, g = 0.45, b = 0.15 }, dash = true },
+      { bkey = bkey, key = r.key .. "|c", name = r.name, quality = r.quality, merged = r.merged, field = 2, color = { r = 1, g = 0.45, b = 0.15 } },
     }
     g.sig, g.dirty = sig, true
   end
@@ -3347,6 +4189,7 @@ local function refresh(player, mode)
       end
       st.pins = st.pins or {}
       local pins = st.pins[st.kind]
+      if view.kind ~= "row" then pins = pstate.picks end
       if searching and pins then
         local kept = {}
         for _, k in ipairs(pins) do
@@ -3407,6 +4250,10 @@ local function refresh(player, mode)
         KIND.set_sel(gr, gsk)
         local rs = gr.zkey and st.gz_rs and st.gz_rs[gr.zkey]
         if rs and rs.valid then rs.enabled = gr.sel ~= nil end
+        local px = gr.zkey and st.gz_px and st.gz_px[gr.zkey]
+        if px then
+          if px.pause and px.pause.valid then pcall(function() px.pause.toggled = gr.frz_n ~= nil end) end
+        end
         gr.pin_pi, gr.pin_tq = player.index, tps(st) * GROUP
       end
       KIND.chips(st, view, g, hidden)
@@ -3785,6 +4632,7 @@ end
 -- (producers' output) and demand (consumers' input) in watts, read from the game's own
 -- history so the graph is full the moment it opens. Brownouts are shaded red.
 PW.PD_COLORS = { production = { r = 0.95, g = 0.78, b = 0.2 }, demand = { r = 0.35, g = 0.6, b = 1 } }
+PW.ACC_COLOR = { r = 0.45, g = 0.85, b = 0.4 }
 PW.BROWNOUT = 1.01   -- demand this much above production counts as a brownout
 
 function PW.read_hist(st, desc, b, n)
@@ -3803,6 +4651,13 @@ function PW.read_hist(st, desc, b, n)
     for _, nn in ipairs(nets) do
       pcall(function()
         local stats = nn.net.statistics
+        if desc.enames then
+          -- several building types summed (the accumulators: what they gave)
+          for _, nm in ipairs(desc.enames) do
+            p = p + stats.get_flow_count { name = nm, category = "output", precision_index = idx, sample_index = i, count = false } * 60
+          end
+          return
+        end
         if desc.ename then
           -- one building type: what it gave (producers) or drew (consumers)
           local cat = desc.field == 1 and "output" or "input"
@@ -3829,11 +4684,13 @@ end
 -- Red fill between the lines wherever demand runs above production.
 function PW.draw_brownout(g, o, qh, surface, players, from_q)
   g.gaps = g.gaps or {}
-  local first_q = qh - POINTS + 1
+  local first_q = qh - (g.xoff or 0) - KIND.vp(g) + 1
   for q, obj in pairs(g.gaps) do
     if q < first_q or q >= (from_q or first_q) then
       if obj.valid then obj.destroy() end
       g.gaps[q] = nil
+      local l = g.gapx and g.gapx[q]
+      if l then for _, ob in ipairs(l) do if ob.valid then ob.destroy() end end g.gapx[q] = nil end
     end
   end
   if g.storms then
@@ -3855,19 +4712,42 @@ function PW.draw_brownout(g, o, qh, surface, players, from_q)
   end
   local P, D = g.vals[1], g.vals[2]
   if not (P and D) then return end
+  g.gapx = g.gapx or {}
+  local S = KIND.SMOOTH_S
+  local B = PW.BROWNOUT
+  local function y(v) return o.y + ypx(g, v) * PX end
   for q = math.max(from_q or first_q, first_q + 1), qh do
+    local l = g.gapx[q]
+    if l then for _, ob in ipairs(l) do if ob.valid then ob.destroy() end end g.gapx[q] = nil end
     local p0, p1, d0, d1 = P[q - 1], P[q], D[q - 1], D[q]
-    if p0 and p1 and d0 and d1 and (d0 > p0 * PW.BROWNOUT or d1 > p1 * PW.BROWNOUT) then
-      local x0, x1 = world_x(g, o, q - 1), world_x(g, o, q)
-      local function y(v) return o.y + ypx(g, v) * PX end
-      g.gaps[q] = rendering.draw_polygon {
-        color = { r = 0.6, g = 0.1, b = 0.08, a = 0.45 },
-        vertices = {
-          -- vertices are plain positions in 2.x (array[ScriptRenderTarget])
-          { x0, y(math.max(d0, p0)) }, { x0, y(p0) },
-          { x1, y(math.max(d1, p1)) }, { x1, y(p1) },
-        },
-        surface = surface, players = players }
+    if p0 and p1 and d0 and d1 and (d0 > p0 * B or d1 > p1 * B or (d0 > p0 and d1 > p1)) then
+      local xa, xb = world_x(g, o, q - 1), world_x(g, o, q)
+      local first, extra = nil, {}
+      for k = 1, S do
+        -- one piece of the curve: both lines eased (cosine) and the red cut where they cross
+        local ta, tb = (k - 1) / S, k / S
+        local pa, pb = KIND.cosv(p0, p1, ta), KIND.cosv(p0, p1, tb)
+        local da, db = KIND.cosv(d0, d1, ta), KIND.cosv(d0, d1, tb)
+        local ea, eb = da - pa, db - pb
+        if ea > 0 or eb > 0 then
+          local x0, x1 = xa + (xb - xa) * ta, xa + (xb - xa) * tb
+          if ea <= 0 then
+            local f = ea / (ea - eb)
+            x0, pa, da = x0 + (x1 - x0) * f, pa + (pb - pa) * f, pa + (pb - pa) * f
+          elseif eb <= 0 then
+            local f = ea / (ea - eb)
+            x1, pb, db = x0 + (x1 - x0) * f, pa + (pb - pa) * f, pa + (pb - pa) * f
+          end
+          local obj = rendering.draw_polygon {
+            color = KIND.RED_ZONE,
+            -- vertices are plain positions in 2.x (array[ScriptRenderTarget])
+            vertices = { { x0, y(da) }, { x0, y(pa) }, { x1, y(db) }, { x1, y(pb) } },
+            surface = surface, players = players }
+          if first then extra[#extra + 1] = obj else first = obj end
+        end
+      end
+      g.gaps[q] = first
+      if #extra > 0 then g.gapx[q] = extra end
     end
   end
 end
@@ -4228,8 +5108,8 @@ local function power_refresh(player, st)
     end
   end
   if ps.sel and not find_net(ps, ps.sel) and not ps.scan then ps.sel = nil end
-  local rows, idle = power_rows(st)
-  PW.graphs(player, st)
+  local rows, idle = GB.prof("tab pw rows", power_rows, st)
+  GB.prof("tab pw graphs", PW.graphs, player, st)
   -- networks: only with more than one
   local many = #rows > 1
   if pv.netsp.visible ~= many or (PW.storm(player, st).on or false) ~= pv.storm then
@@ -4516,34 +5396,6 @@ function PW.pg_step(player, st)
   end
 end
 
-function PW.pg_build(f, player, st, height)
-  local row = f.add { type = "flow", direction = "horizontal" }
-  row.style.horizontal_spacing = 8
-  row.style.padding = 4
-  local w = math.floor((TG.TABLE_W - 24) / 2)
-  local out = {}
-  for _, what in ipairs({ "producers", "consumers" }) do
-    local col = row.add { type = "frame", style = "inside_shallow_frame", direction = "vertical" }
-    col.style.width = w
-    col.style.height = height - 12
-    col.style.padding = 6
-    local head = col.add { type = "flow", direction = "horizontal" }
-    head.style.vertical_align = "center"
-    head.add { type = "label", style = "caption_label", caption = { "production-plus.pg-title-" .. what } }
-    local note = head.add { type = "label" }
-    note.style.font_color = CLR.LABEL
-    local push = head.add { type = "empty-widget" }
-    push.style.horizontally_stretchable = true
-    local fields = GR.ov_pmin(head, player, what, nil)
-    local sp = col.add { type = "scroll-pane", vertical_scroll_policy = "auto", horizontal_scroll_policy = "never" }
-    sp.style.horizontally_stretchable = true
-    sp.style.vertically_stretchable = true
-    local t = sp.add { type = "table", column_count = 1 }
-    t.style.vertical_spacing = 2
-    out[what] = { note = note, table = t, fields = fields, w = w, rows = {}, col = col }
-  end
-  return out
-end
 
 function PW.pg_fill(player, st)
   local pv = st.power_view
@@ -4712,9 +5564,15 @@ function PW.reserve(player, st)
   -- and with no accumulators the fuel in them and in logistic storage
   out.steam, out.store, out.fnames = 0, 0, {}
   local maxw = {}
+  st.pw_boil = st.pw_boil or {}
   for _, s in ipairs(power_surfaces(player, st)) do
     pcall(function()
-      for _, b in ipairs(s.find_entities_filtered { type = { "boiler", "reactor" }, force = player.force }) do
+      local bl = st.pw_boil[s.index]
+      if not bl or game.tick - bl.t > 3600 then
+        bl = { t = game.tick, list = s.find_entities_filtered { type = { "boiler", "reactor" }, force = player.force } }
+        st.pw_boil[s.index] = bl
+      end
+      for _, b in ipairs(bl.list) do if b.valid then
         local q = b.quality and b.quality.name or "normal"
         local mk = b.name .. "/" .. q
         local w = maxw[mk]
@@ -4745,7 +5603,7 @@ function PW.reserve(player, st)
           out.fuel = out.fuel + j
           if b.status == defines.entity_status.working then out.draw = out.draw + w end
         end
-      end
+      end end
     end)
     -- the same fuels in logistic storage
     if out.cap <= 0 and next(out.fnames) then
@@ -4785,16 +5643,7 @@ function PW.record(tick)
         local rec = storage.pwr[key]
         if not rec then rec = {}; storage.pwr[key] = rec end
         rec.kind = r.cap > 0 and "acc" or "fuel"
-        for _, sk in ipairs(EV.SCALES) do
-          local t = TICKS_PER_SAMPLE[sk]
-          if tick % t == 0 then
-            local ring = rec[sk]
-            if not ring then ring = {}; rec[sk] = ring end
-            local m = tick / t
-            ring[m] = v
-            ring[m - EV.KEEP] = nil
-          end
-        end
+        for _, sk in ipairs(EV.SCALES) do KIND.ring_put(rec, sk, tick, v, EV.KEEP) end
       end
     end
   end
@@ -4802,70 +5651,131 @@ end
 
 -- Per building type, the networks' statistics now (W) and at the start of the time range,
 -- with how many there are. Cached for 5 s.
+-- How many of a building there are on a planet. Counting searches the whole planet, so a count
+-- is kept for a minute, and stale ones are redone a couple per call (a new name is counted now).
+-- (from the power groups when their scan is done: it counted them already, a few per tick)
+KIND.pg_memo = setmetatable({}, { __mode = "k" })
+function PW.count_all(player, st, surfaces, nm)
+  local pg = st.pg
+  if pg and pg.res and pg.key == PW.pg_key(st, player) then
+    local m = KIND.pg_memo[pg.res]
+    if not m then
+      m = {}
+      for _, what in ipairs({ "producers", "consumers" }) do
+        for _, cl in ipairs(pg.res[what] or {}) do
+          for name, n in pairs(cl.names or {}) do m[name] = (m[name] or 0) + n end
+        end
+      end
+      KIND.pg_memo[pg.res] = m
+    end
+    if m[nm] then return m[nm] end
+  end
+  local n = 0
+  for _, s in ipairs(surfaces) do n = n + PW.count(player, st, s, nm) end
+  return n
+end
+function PW.count(player, st, s, nm)
+  st.pw_counts = st.pw_counts or {}
+  local k = s.index .. "|" .. nm
+  local c = st.pw_counts[k]
+  local stale = not c or game.tick - c.t > 3600
+  if stale and (PW.recount or 0) < 2 then
+    PW.recount = (PW.recount or 0) + 1
+    local n = 0
+    pcall(function() n = s.count_entities_filtered { name = nm, force = player.force } end)
+    c = { n = n, t = game.tick }
+    st.pw_counts[k] = c
+  end
+  return c and c.n or 0
+end
+-- What makes and uses power, by building type (now, and at the start of the range), plus
+-- accumulators. Reading every network's statistics is slow on a big base (seconds on a map
+-- with hundreds of networks), so after the first time it's redone in the background, a few
+-- networks per tick (PW.types_step), and the last result shows until the new one is done.
+PW.TYPES_BUDGET = 4    -- building types read per tick by the background refresh
 function PW.types(player, st)
   local ps = power_state(st)
   local key = PW.pg_key(st, player) .. "|" .. tostring(ps.scan_started) .. "|" .. graph_key(st)
   local c = st.pw_types
-  if c and c.key == key and game.tick - c.t < 300 then return c end
-  local idx = defines.flow_precision_index[graph_key(st)]
-  local out = { key = key, t = game.tick, producers = {}, consumers = {}, ptot = 0, ctot = 0 }
-  local acc = { producers = {}, consumers = {} }
+  if c and c.key == key then
+    if game.tick - c.t >= 300 and not (st.pw_tjob and st.pw_tjob.key == key) then st.pw_tjob = PW.types_begin(player, st, key) end
+    return c
+  end
+  -- nothing for this view yet: all now
+  local j = PW.types_begin(player, st, key)
+  while not PW.types_run(player, st, j, math.huge) do end
+  st.pw_tjob = nil
+  return st.pw_types
+end
+function PW.types_begin(player, st, key)
+  local ps = power_state(st)
+  -- one entry per network and building type, so the work can stop anywhere
+  local work = {}
   for _, n in ipairs(ps.nets or {}) do
-    if n.net.valid and (not ps.sel or n.key == ps.sel) then
+    if (not ps.sel or n.key == ps.sel) and n.net and n.net.valid then
+      for _, nm in ipairs(n.prod_names or {}) do work[#work + 1] = { n, "producers", nm } end
+      for _, nm in ipairs(n.cons_names or {}) do work[#work + 1] = { n, "consumers", nm } end
+      for _, nm in ipairs(n.acc_names or {}) do work[#work + 1] = { n, "acc", nm } end
+    end
+  end
+  return { key = key, idx = defines.flow_precision_index[graph_key(st)], work = work, i = 1, t = game.tick,
+    acc = { producers = {}, consumers = {} }, am = {}, alist = {} }
+end
+function PW.types_step(player, st)
+  local j = st.pw_tjob
+  if not j then return end
+  if not (st.pw_types and st.pw_types.key == j.key) then st.pw_tjob = nil return end
+  if PW.types_run(player, st, j, PW.TYPES_BUDGET) then st.pw_tjob = nil end
+end
+-- reads up to `budget` building types; true once finished
+function PW.types_run(player, st, j, budget)
+  local done = 0
+  local idx = j.idx
+  while j.i <= #j.work and done < budget do
+    local w = j.work[j.i]
+    j.i = j.i + 1
+    done = done + 1
+    local n, what, nm = w[1], w[2], w[3]
+    if n.net and n.net.valid then
       pcall(function()
         local stats = n.net.statistics
-        for what, list in pairs({ producers = n.prod_names or {}, consumers = n.cons_names or {} }) do
+        if what == "acc" then
+          local x = j.am[nm]
+          if not x then x = { name = nm, inw = 0, outw = 0, n = 0 }; j.am[nm] = x; j.alist[#j.alist + 1] = x end
+          x.inw = x.inw + PW.flow_w(stats, nm, "input")
+          x.outw = x.outw + PW.flow_w(stats, nm, "output")
+        else
           local cat = what == "producers" and "output" or "input"
-          for _, nm in ipairs(list) do
-            local x = acc[what][nm] or { name = nm, now = 0, old = 0 }
-            acc[what][nm] = x
-            x.now = x.now + PW.flow_w(stats, nm, cat)
-            -- start of the range: the oldest few samples
-            local o = 0
-            for i = SAMPLES - 9, SAMPLES do
-              o = o + stats.get_flow_count { name = nm, category = cat, precision_index = idx, sample_index = i, count = false } * 60
-            end
-            x.old = x.old + o / 10
+          local x = j.acc[what][nm] or { name = nm, now = 0, old = 0 }
+          j.acc[what][nm] = x
+          x.now = x.now + PW.flow_w(stats, nm, cat)
+          -- start of the range: the oldest few samples
+          local o = 0
+          for i = SAMPLES - 9, SAMPLES do
+            o = o + stats.get_flow_count { name = nm, category = cat, precision_index = idx, sample_index = i, count = false } * 60
           end
+          x.old = x.old + o / 10
         end
       end)
     end
   end
+  if j.i <= #j.work then return false end
+  PW.recount = 0
+  local out = { key = j.key, t = game.tick, producers = {}, consumers = {}, ptot = 0, ctot = 0, acc = j.alist }
   local surfaces = power_surfaces(player, st)
-  for what, list in pairs(acc) do
+  for what, list in pairs(j.acc) do
     for nm, x in pairs(list) do
       if x.now > 1 or x.old > 1 then
         x.delta = x.now - x.old
-        x.n = 0
-        for _, s in ipairs(surfaces) do
-          pcall(function() x.n = x.n + s.count_entities_filtered { name = nm, force = player.force } end)
-        end
+        x.n = PW.count_all(player, st, surfaces, nm)
         out[what][#out[what] + 1] = x
         if what == "producers" then out.ptot = out.ptot + x.now else out.ctot = out.ctot + x.now end
       end
     end
   end
   table.sort(out.producers, function(a, b) return a.now > b.now end)
-  -- accumulators: storage, with what goes in and out now
-  out.acc = {}
-  local am = {}
-  for _, n in ipairs(ps.nets or {}) do
-    if n.net.valid and (not ps.sel or n.key == ps.sel) then
-      pcall(function()
-        local stats = n.net.statistics
-        for _, nm in ipairs(n.acc_names or {}) do
-          local x = am[nm]
-          if not x then x = { name = nm, inw = 0, outw = 0, n = 0 }; am[nm] = x; out.acc[#out.acc + 1] = x end
-          x.inw = x.inw + PW.flow_w(stats, nm, "input")
-          x.outw = x.outw + PW.flow_w(stats, nm, "output")
-        end
-      end)
-    end
-  end
   for _, x in ipairs(out.acc) do
-    for _, s in ipairs(surfaces) do
-      pcall(function() x.n = x.n + s.count_entities_filtered { name = x.name, force = player.force } end)
-    end
+    x.n = PW.count_all(player, st, surfaces, x.name)
   end
   table.sort(out.consumers, function(a, b)
     local da, db = math.abs(a.delta), math.abs(b.delta)
@@ -4873,7 +5783,7 @@ function PW.types(player, st)
     return a.now > b.now
   end)
   st.pw_types = out
-  return out
+  return true
 end
 
 -- Groups of one building type (from the gathered power groups), for the tooltip and the map.
@@ -5153,9 +6063,9 @@ function PW.graphs(player, st)
   local ps = power_state(st)
   local key = ps.sel or PW.ALL
   local gen = tostring(ps.scan_started) .. "|" .. (ps.scan and "s" or "d")   -- new data after a scan: new buffers
-  local where = PW.pg_key(st, player)
-  local types = PW.types(player, st)
-  local cap = PW.capacity(player, st)
+  local where = GB.prof("tab pw g key", PW.pg_key, st, player)
+  local types = GB.prof("tab pw g types", PW.types, player, st)
+  local cap = GB.prof("tab pw g capacity", PW.capacity, player, st)
   -- A: production vs demand, peak demand (dashed), a picked consumer, capacity as a ceiling line
   local storm = st.power_view and st.power_view.storm
   local acc_sig = function(sig)
@@ -5203,7 +6113,8 @@ function PW.graphs(player, st)
         { custom = true, pwhist = true, pl = true, bkey = bk, key = bk .. "|d", net_key = key, field = 2,
           color = PW.PD_COLORS.demand, sprite = pick_sprite("item/assembling-machine-1", "item/small-lamp", "item/small-electric-pole") },
         { custom = true, pwhist = true, pl = true, peak = true, dash = true, bkey = bk, key = bk .. "|pk", net_key = key, field = 2,
-          color = { r = 0.55, g = 0.75, b = 1 }, sprite = pick_sprite("virtual-signal/up-arrow", "virtual-signal/signal-P", "item/small-lamp") },
+          color = { r = 0.55, g = 0.75, b = 1 }, label = { "production-plus.xh-peak-demand" },
+          sprite = pick_sprite("virtual-signal/up-triangle", "virtual-signal/shape-triangle", "virtual-signal/signal-P", "item/small-lamp") },
       }
       if line then
         descs[4] = { custom = true, pwhist = true, pl = true, ename = line, bkey = bk .. "|" .. line, key = bk .. "|l", net_key = key, field = 2,
@@ -5232,7 +6143,7 @@ function PW.graphs(player, st)
   -- D: reserve (accumulator charge in %, or fuel in minutes)
   local gd = st.graphs[7]
   if gd then
-    local r = PW.reserve(player, st)
+    local r = GB.prof("tab pw g reserve", PW.reserve, player, st)
     local kind = r.cap > 0 and "acc" or "fuel"
     gd.unit = kind == "acc" and "%" or nil
     gd.yfix = kind == "acc" and 100 or nil
@@ -5780,7 +6691,13 @@ function PW.nw_series(nw)
   if (g.ceil or 0) ~= (cap or 0) and math.abs((g.ceil or 0) - (cap or 0)) > (cap or 0) * 0.05 then g.dirty = true end
   g.ceil = cap
   g.stages = cap and { { v = cap, label = { "production-plus.pw-capacity-line", fmt_power(cap) } } } or nil
-  local bk = "nw|" .. tostring(nw.key)
+  local am = nw.res and nw.res.accmax or 0
+  if am > 0 then
+    -- what the generators can give plus everything the accumulators can push out at once
+    g.stages = g.stages or {}
+    g.stages[#g.stages + 1] = { v = (cap or 0) + am, label = { "production-plus.nw-acc-line", fmt_power((cap or 0) + am) } }
+  end
+  local bk = "nw|" .. tostring(nw.key) .. (#(nw.acc or {}) > 0 and "|a" or "")
   if g.sig ~= bk then
     g.descs = {
       { custom = true, pwhist = true, pl = true, bkey = bk, key = bk .. "|p", net_key = nw.key, field = 1,
@@ -5788,6 +6705,11 @@ function PW.nw_series(nw)
       { custom = true, pwhist = true, pl = true, bkey = bk, key = bk .. "|d", net_key = nw.key, field = 2,
         color = PW.PD_COLORS.demand, sprite = pick_sprite("item/assembling-machine-1", "item/small-lamp", "item/small-electric-pole") },
     }
+    if #(nw.acc or {}) > 0 then
+      -- what the accumulators gave, as its own line (it's part of the supply line too)
+      g.descs[3] = { custom = true, pwhist = true, pl = true, bkey = bk .. "|acc", key = bk .. "|a", net_key = nw.key, field = 1,
+        enames = nw.acc, color = PW.ACC_COLOR, sprite = pick_sprite("item/accumulator", "utility/questionmark") }
+    end
     g.sig, g.dirty, g.panel = bk, true, "power"
   end
 end
@@ -5827,6 +6749,8 @@ function PW.nw_close(player)
   if f and f.valid then f.destroy() end
   PW.nw_clear(st)
   if storage.nw_open then storage.nw_open[player.index] = nil end
+  -- the game zoom back, unless the Production Plus window still holds it
+  if not (storage.open and storage.open[player.index] and player.gui.screen[WINDOW]) then GB.ZL.give(player, st) end
 end
 
 function PW.nw_build(player, st)
@@ -5969,7 +6893,7 @@ function PW.nw_scan_start(player, st)
   local nw = st.nw
   if not (nw and nw.surface.valid) then return end
   local s = { phase = "poles", i = 0, t0 = game.tick, gens = {}, cons = {}, poles = 0, own = {}, other = {},
-    fuel = { n = 0, w = 0, pos = {} }, sw = { n = 0, pos = {} }, accn = 0, steam_sup = 0 }
+    fuel = { n = 0, w = 0, pos = {} }, sw = { n = 0, pos = {} }, accn = 0, accmax = 0, accpos = {}, steam_sup = 0 }
   s.list = nw.surface.find_entities_filtered { type = "electric-pole", force = player.force }
   nw.scan = s
 end
@@ -6063,6 +6987,10 @@ function PW.nw_scan_step(player, st)
         local nm = e.name
         if s.isacc[nm] then
           s.accn = s.accn + 1
+          -- the most it can give at once, whatever it holds (quality included)
+          local ok, fl = pcall(function() return e.electric_output_flow_limit end)
+          if ok and fl then s.accmax = s.accmax + fl * 60 end
+          if #s.accpos < 400 then s.accpos[#s.accpos + 1] = e.position end
         elseif s.isprod[nm] then
           local x = s.gens[nm]
           if not x then x = { name = nm, n = 0, run = 0, max = 0, idle = {} }; s.gens[nm] = x end
@@ -6246,6 +7174,12 @@ function PW.nw_problems(player, st, L, cap)
   local function add(sev, cap_, pos, cost)
     out[#out + 1] = { sev = sev, cap = cap_, pos = pos, cost = cost or 0 }
   end
+  if L.sat and L.sat < 0.995 and r and (r.accmax or 0) > 0 and L.cap > 0 and L.e > L.cap * 0.05 then
+    local short = math.max(0, L.asked - L.d)
+    local per = r.accmax / math.max(1, r.accn)
+    add(3, { "production-plus.nw-p-accmax", fmt_power(r.accmax), fmt_power(short), math.max(1, math.ceil(short / math.max(1, per))) },
+      r.accpos, short + 1)
+  end
   if L.sat and L.sat < 0.995 then
     add(3, { "production-plus.nw-p-brown", math.floor(L.sat * 100 + 0.5), GB.fmt_dur(game.tick - (nw.brown_t or game.tick)),
       fmt_power(L.asked - L.d) }, nil, L.asked - L.d)
@@ -6313,7 +7247,17 @@ function PW.nw_fill(player, st)
     r and r.poles or "…", r and (function() local n = 0 for _, x in pairs(r.cons) do n = n + x.n end return n end)() or "…" }
   -- verdict
   local head, detail, col
-  if brown then
+  local accmax = r and r.accmax or 0
+  local capped = brown and accmax > 0 and L.cap > 0 and L.e > L.cap * 0.05
+  if capped then
+    -- energy stored but machines short: the accumulators give all they can at once
+    col = GB.STATE.bad
+    local short = math.max(0, L.asked - L.d)
+    local per = accmax / math.max(1, r.accn)
+    head = { "production-plus.nw-v-accmax", math.floor(L.sat * 100 + 0.5) }
+    detail = { "production-plus.nw-v-accmax-d", fmt_energy(L.e), fmt_power(accmax), r.accn, fmt_power(per), fmt_power(short),
+      math.max(1, math.ceil(short / math.max(1, per))) }
+  elseif brown then
     col = GB.STATE.bad
     head = { "production-plus.nw-v-brown", math.floor(L.sat * 100 + 0.5) }
     detail = { "", { "production-plus.nw-v-brown-d", fmt_power(L.asked - L.d) } }
@@ -6511,6 +7455,7 @@ function PW.nw_tick(tick)
       open[index] = nil
       if player then PW.nw_close(player) end
     else
+      GB.ZL.hold(player, st)   -- the wheel zooms the window's graph, not the world behind it
       PW.nw_scan_step(player, st)
       if (tick + index) % 30 == 0 then PW.nw_fill(player, st) end
       if (tick + index) % 60 == 0 then PW.nw_series(st.nw) end
@@ -6938,6 +7883,27 @@ function PL.cloud_sprite(surface)
   return pick_sprite("airborne-pollutant/" .. pollutant, "airborne-pollutant/pollution", "utility/questionmark"), pollutant
 end
 
+-- Icons for the made / absorbed lines: the biggest source on the planet now (what makes most of
+-- it; looked up once a minute), and a tree for what absorbs it.
+function PL.top_source(surface)
+  storage.pp_top_src = storage.pp_top_src or {}
+  local c = surface and storage.pp_top_src[surface.name]
+  if c and game.tick - c.t < 3600 then return c.sprite end
+  local best, bv
+  pcall(function()
+    local stats = game.get_pollution_statistics(surface)
+    local idx = defines.flow_precision_index.one_minute
+    for name in pairs(stats.input_counts) do
+      local v = stats.get_flow_count { name = name, category = "input", precision_index = idx, count = true }
+      if prototypes.entity[name] and (not bv or v > bv) then best, bv = name, v end
+    end
+  end)
+  local sprite = best and pick_sprite("entity/" .. best, "item/" .. best, "item/assembling-machine-2")
+    or pick_sprite("item/assembling-machine-2", "utility/questionmark")
+  if surface then storage.pp_top_src[surface.name] = { t = game.tick, sprite = sprite } end
+  return sprite
+end
+function PL.tree_sprite() return pick_sprite("entity/tree-01", "item/wood", "utility/questionmark") end
 function PL.totdesc(sname, field, extra)
   local t = { pltot = true, pl = true, surface = sname, bkey = "pltot|" .. sname, key = "pltot|" .. sname .. "|" .. (field or 0), field = field }
   for k, v in pairs(extra or {}) do t[k] = v end
@@ -6947,14 +7913,13 @@ end
 function PL.descs(st, g)
   local sname = st.pl_surface
   if not sname then return end
-  local sig = "pl-net4|" .. sname
+  local src = PL.top_source(game.surfaces[sname])
+  local sig = "pl-net5|" .. sname .. "|" .. src
   if g.sig == sig then return end
   local cloud = PL.cloud_sprite(game.surfaces[sname])
   g.descs = {
-    PL.totdesc(sname, 1, { sprite = pick_sprite("virtual-signal/up-arrow", "utility/questionmark"), color = { r = 0.55, g = 0.25, b = 0.22 },
-      icon_scale = 0.7, icon_tint = { r = 0.9, g = 0.4, b = 0.35 } }),
-    PL.totdesc(sname, 2, { sprite = pick_sprite("virtual-signal/down-arrow", "utility/questionmark"), color = { r = 0.22, g = 0.5, b = 0.24 },
-      icon_scale = 0.7, icon_tint = { r = 0.4, g = 0.8, b = 0.4 } }),
+    PL.totdesc(sname, 1, { sprite = src, color = { r = 0.55, g = 0.25, b = 0.22 }, label = { "production-plus.xh-made" } }),
+    PL.totdesc(sname, 2, { sprite = PL.tree_sprite(), color = { r = 0.22, g = 0.5, b = 0.24 }, label = { "production-plus.xh-absorbed" } }),
     PL.totdesc(sname, 3, { sprite = cloud, color = { r = 0.9, g = 0.9, b = 0.9 }, signcolor = true, thick = true }),
   }
   g.sig, g.dirty, g.panel = sig, true, "net"
@@ -7119,26 +8084,33 @@ function PL.chunk_deleted(e)
 end
 
 -- Recorded every EV.EVERY ticks, on the same scales as evolution.
+-- a sample into a history ring, once per sample period whatever tick it lands on
+function KIND.ring_put(rec, sk, tick, v, keep)
+  local t = TICKS_PER_SAMPLE[sk]
+  local n = math.floor(tick / t)
+  rec.ln = rec.ln or {}
+  if rec.ln[sk] == n then return end
+  rec.ln[sk] = n
+  local ring = rec[sk]
+  if not ring then ring = {}; rec[sk] = ring end
+  ring[n] = v
+  ring[n - keep] = nil
+  ring[n - keep - 1] = nil
+end
 function PL.record(tick)
   storage.plh = storage.plh or {}
+  local slot = tick % EV.EVERY
   for _, s in pairs(game.surfaces) do
-    if PL.tracked(s) then
+    -- every planet once per EV.EVERY ticks, each on its own tick (reading a planet's total
+    -- pollution is slow on a big map; all at once made a hitch)
+    if (s.index * 37) % EV.EVERY == slot and PL.tracked(s) then
       local ok, total = pcall(function() return s.get_total_pollution() end)
       local c = storage.plc and storage.plc[s.name]
       local rec = storage.plh[s.name]
       if ok and total and (total > 0 or rec) then
         if not rec then rec = { since = tick }; storage.plh[s.name] = rec end
         local v = { total, c and c.cloud, c and c.inside }
-        for _, key in ipairs(EV.SCALES) do
-          local t = TICKS_PER_SAMPLE[key]
-          if tick % t == 0 then
-            local ring = rec[key]
-            if not ring then ring = {}; rec[key] = ring end
-            local n = tick / t
-            ring[n] = v
-            ring[n - EV.KEEP] = nil
-          end
-        end
+        for _, key in ipairs(EV.SCALES) do KIND.ring_put(rec, key, tick, v, EV.KEEP) end
       end
     end
   end
@@ -7216,7 +8188,7 @@ function PL.draw_marks(st, g, o, qh, surface, players)
   local list = storage.pla and storage.pla[g.attacks]
   g.marks = g.marks or {}
   local per = tps(st) * GROUP
-  local first_q = qh - POINTS + 1
+  local first_q = qh - (g.xoff or 0) - KIND.vp(g) + 1
   -- drop marks that scrolled off
   for t, mk in pairs(g.marks) do
     if t / per < first_q then
@@ -9590,6 +10562,7 @@ function EV.wheel(e, dir)
   if not (view and view.vul and view.map and view.map.valid) then st.vul_mm_hover = nil return end
   EV.map_zoom(game.get_player(e.player_index), st, dir)
 end
+script.on_event("pp-trace-lock", function(e) KIND.trace_lock(e) end)
 script.on_event("pp-wheel-in", function(e) if not KIND.graph_wheel(e, 1) then EV.wheel(e, 1) end end)
 script.on_event("pp-wheel-out", function(e) if not KIND.graph_wheel(e, -1) then EV.wheel(e, -1) end end)
 script.on_event("pp-wheel-pan-up", function(e) KIND.graph_wheel(e, 1, true) end)
@@ -9627,6 +10600,9 @@ end
 -- s = { key, kind = "box"|"point", surface, color, title, label, groups = { {x1,y1,x2,y2,count} or {x,y} } }
 function GR.start(player, st, s)
   if #s.groups == 0 then return end
+  if st.pr_map then GR.pr_finish(player, st) end
+  if st.lr_map then GR.lr_finish(player, st) end
+  if st.hm_map then GR.hm_finish(player, st) end
   local old = st.gr_map
   if old and old.key == s.key and old.surface == s.surface then
     GR.pick(player, st, (old.cur % #old.groups) + 1)   -- clicking the same button again: next group
@@ -9917,15 +10893,14 @@ GR.OV.MINI.OUT = { DX = 10, DY = -56 }   -- (and 16 px more up: bottom level wit
 
 -- "map" (chart) or "world" (the minimap is showing).
 -- Cog setting: keep the panel as the column beside the minimap in map view too.
-function GR.ov_column(player)
-  local v = false
-  pcall(function() v = player.mod_settings["pp-ov-column"].value end)
-  return v == true
-end
+function GR.ov_column(player) return true end   -- (0.4.6: the map bar is gone, the column is the only place)
 
 -- Traffic overlay kept on with the map closed: the panel stays up as the column beside the
 -- minimap, with its collapse button.
-function GR.ov_away(player) return LG.tr_away(player, get_state(player.index)) end
+function GR.ov_away(player)
+  local st = get_state(player.index)
+  return LG.tr_away(player, st) or GR.pr_away(player, st) or GR.lr_away(player, st) or GR.hm_away(player, st)
+end
 
 -- The column beside the minimap gets the collapse button: cog setting on, or map closed.
 function GR.ov_has_collapse(player) return GR.ov_column(player) or GR.ov_away(player) end
@@ -9938,7 +10913,7 @@ function GR.ov_collapsed(player)
 end
 
 function GR.ov_mode(player)
-  if GR.ov_column(player) then return "world" end
+  do return "world" end
   local mode
   pcall(function() mode = player.render_mode end)
   -- remote view zoomed in past the map shows the world as "chart_zoomed_in" (with the minimap)
@@ -9948,13 +10923,20 @@ end
 GR.OV.KINDS = {
   { k = "pollution", sprites = { "airborne-pollutant/pollution", "utility/show_pollution_in_map_view", "item/coal" } },
   { k = "bases", sprites = { "entity/biter-spawner" } },
+  { k = "rafts", sprites = { "entity/gleba-spawner", "entity/gleba-spawner-small", "item/pentapod-egg", "entity/biter-spawner" } },
   { k = "producers", sprites = { "entity/steam-engine", "utility/electricity_icon" } },
   { k = "consumers", sprites = { "entity/assembling-machine-2", "utility/electricity_icon_unplugged" } },
+  { k = "radius", sprites = { "item/medium-electric-pole", "entity/medium-electric-pole", "item/small-electric-pole", "utility/electricity_icon" } },
+  { k = "rods", sprites = { "item/lightning-rod", "entity/lightning-rod", "item/lightning-collector", "utility/questionmark" } },
+  { k = "heat", sprites = { "item/heat-pipe", "entity/heat-pipe", "item/heating-tower", "utility/questionmark" } },
   { k = "territory", sprites = { "entity/small-demolisher", "utility/show_enemy_in_map_view", "entity/medium-worm-turret" } },
   { k = "traffic", sprites = { "entity/logistic-robot", "item/logistic-robot" } },
 }
 
 function GR.ov_active(st)
+  if st.pr_map then return "radius" end
+  if st.lr_map then return "rods" end
+  if st.hm_map then return "heat" end
   if st.vul_map then return "territory" end
   if st.tr_map then return "traffic" end
   return st.gr_map and st.gr_map.ov or nil
@@ -9974,6 +10956,9 @@ function GR.ov_end(player, st)
   if not k then return end
   if k == "territory" then EV.vul_end(player, st)
   elseif k == "traffic" then LG.tr_finish(player, st)
+  elseif k == "radius" then GR.pr_finish(player, st)
+  elseif k == "rods" then GR.lr_finish(player, st)
+  elseif k == "heat" then GR.hm_finish(player, st)
   else GR.finish(player, st) end
 end
 
@@ -9995,15 +10980,21 @@ function GR.ov_build(player)
   -- world view: the option box is its own element, made first so the column (made next)
   -- is drawn over it and hides the joint; the column never moves, whatever the box's width
   -- (map bar too: the box hangs under the bar, its top tucked under the bar's bottom edge)
-  if not tucked then
+  local winbox = st.om_box and st.om_box.valid
+  if winbox then
     local act0 = GR.ov_active(st)
-    if act0 == "traffic" or act0 == "producers" or act0 == "consumers" then
+    if act0 == "traffic" or act0 == "producers" or act0 == "consumers" or act0 == "radius" or act0 == "rods" or act0 == "heat" then
       local wing = player.gui.screen.add { type = "frame", name = GR.OV.WING_NAME, direction = "vertical",
         tags = { k = act0, mode = mode } }
       wing.style.padding = 2
       -- map bar: the traffic tools' box reaches the bar's right edge (measured in game)
       if act0 == "traffic" and not vert then wing.style.right_padding = 2 + GR.OV.BAR.RIGHT_PAD end
       if act0 == "traffic" then GR.ov_opts(wing, st, vert and "horizontal" or "vertical", player)
+      elseif act0 == "radius" then GR.pr_opts(wing, st, "horizontal")
+      elseif act0 == "rods" then GR.lr_opts(wing, st, "horizontal")
+      elseif act0 == "heat" then
+        local fl = wing.add { type = "flow", direction = "horizontal" }
+        GR.hm_opts(fl, st, "vertical")
       else GR.ov_pmin(wing, player, act0, true) end
     end
   end
@@ -10032,6 +11023,8 @@ function GR.ov_build(player)
       dot.style.left_padding = 3
     end
     GR.ov_place(player, f)
+    GR.om_box_fill(player, st)
+    GR.ov_back(player)
     return
   end
   local traffic = active == "traffic"
@@ -10058,8 +11051,43 @@ function GR.ov_build(player)
     body = f.add { type = "flow", direction = "horizontal" }
     body.style.horizontal_spacing = 0
     -- the wing's frame starts level with the column's frame, one slot row per slot above
-    local box = body.add { type = "frame", direction = "vertical" }
+    -- B (0.4.6): one frame that widens to the left: [ options | every overlay | column ]
+    local box = body.add { type = "frame", direction = "horizontal" }
     box.style.padding = 2
+    -- (a frame has no spacing of its own: a flow inside it does)
+    local frame0 = box
+    box = frame0.add { type = "flow", direction = "horizontal" }
+    box.style.horizontal_spacing = 4
+    local act0 = GR.ov_active(st)
+    local top0 = GR.ov_has_collapse(player) and 20 or 0
+    if not winbox and (act0 == "traffic" or act0 == "producers" or act0 == "consumers" or act0 == "radius" or act0 == "rods" or act0 == "heat") then
+      local dr = box.add { type = "flow", direction = "vertical" }
+      dr.style.top_margin = top0
+      if act0 == "traffic" then GR.ov_opts(dr, st, "vertical", player)
+      elseif act0 == "radius" then GR.pr_opts(dr, st, "vertical")
+      elseif act0 == "rods" then GR.lr_opts(dr, st, "vertical")
+      elseif act0 == "heat" then GR.hm_opts(dr, st, "vertical")
+      else GR.ov_pmin(dr, player, act0, true) end
+      st.ov_drawer_w = (act0 == "heat" and GR.HM.LEGEND_W or (act0 == "traffic" or act0 == "radius" or act0 == "rods") and GR.OV.BTN or GR.OV.PMIN_W) + 4
+    else
+      st.ov_drawer_w = 0
+    end
+    if st.ov_exp then
+      local ok, grid = pcall(box.add, { type = "frame", style = "slot_button_deep_frame", direction = "horizontal" })
+      if not ok then grid = box.add { type = "frame", style = "inside_deep_frame", direction = "horizontal" } end
+      grid.style.padding = 0
+      grid.style.top_margin = top0
+      local rows = GR.OV.SLOTS
+      local cols = GR.ov_exp_cols()
+      local colf = {}
+      for c = cols, 1, -1 do
+        local fl = grid.add { type = "flow", direction = "vertical" }
+        fl.style.vertical_spacing = 0
+        colf[c] = fl
+      end
+      for i, d in ipairs(GR.OV.KINDS) do GR.ov_button(colf[math.ceil(i / rows)], player, st, d, GR.OV.BTN) end
+      st.ov_drawer_w = st.ov_drawer_w + cols * GR.OV.BTN + 4
+    end
     inner = box.add { type = "flow", direction = "vertical" }
     inner.style.vertical_spacing = 0
   end
@@ -10086,7 +11114,6 @@ function GR.ov_build(player)
   local row = inset.add { type = "flow", direction = vert and "vertical" or "horizontal" }
   -- a flow only takes the spacing of its own direction
   if vert then row.style.vertical_spacing = 0 else row.style.horizontal_spacing = 0 end
-  local rafts = GB.raft_world(surface)
   -- slot 1 is the page slot: ‹ › and the page; the other slots show that page's overlays
   local per, pages = GR.ov_pages()
   st.ov_page = math.max(1, math.min(pages, st.ov_page or 1))
@@ -10119,25 +11146,7 @@ function GR.ov_build(player)
   pl.style.top_padding = -3
   pl.style.font_color = CLR.LABEL
   for i, d in ipairs(GR.OV.KINDS) do
-    if math.ceil(i / per) ~= st.ov_page then goto next_kind end
-    local on = active == d.k or (pending and pending.k == d.k)
-    local style = on and "yellow_slot_button" or "slot_button"
-    local sprites, lk = d.sprites, d.k
-    if d.k == "bases" and rafts then sprites, lk = GB.RAFT_SPRITES, "rafts" end
-    local ok, b = pcall(row.add, { type = "sprite-button", style = style, sprite = pick_sprite(table.unpack(sprites)),
-      tags = { pp = "ov", k = d.k }, tooltip = { "", { "production-plus.ov-" .. lk }, "\n", { "production-plus.ov-" .. lk .. "-tooltip" } } })
-    if not ok then
-      b = row.add { type = "sprite-button", style = "slot_button", sprite = pick_sprite(table.unpack(sprites)),
-        tags = { pp = "ov", k = d.k }, tooltip = { "", { "production-plus.ov-" .. lk }, "\n", { "production-plus.ov-" .. lk .. "-tooltip" } } }
-      if on then pcall(function() b.toggled = true end) end
-    end
-    b.style.size = GR.OV.BTN
-    if d.k == "territory" then b.enabled = EV.has_territories(surface) end
-    if away and d.k ~= "traffic" then
-      b.enabled = false
-      b.tooltip = { "", { "production-plus.ov-" .. d.k }, "\n", { "production-plus.ov-tr-off-map" } }
-    end
-    ::next_kind::
+    if math.ceil(i / per) == st.ov_page then GR.ov_button(row, player, st, d, GR.OV.BTN) end
   end
   -- map bar: the slots sit centred in their frame; what hangs under them is placed by hand
   -- (the invisible panel doesn't centre its children)
@@ -10148,8 +11157,136 @@ function GR.ov_build(player)
     status.style.font_color = CLR.LABEL
     if vert then status.style.maximal_width = (traffic and 4 or 1) * GR.OV.BTN; status.style.single_line = false end
   end
-  if st.ov_exp then GR.ov_exp_build(player, st, surface, active, pending, away, vert) end
   GR.ov_place(player, f)
+  GR.om_box_fill(player, st)
+  GR.ov_back(player)
+end
+
+-- The overlay menu (0.4.6): the column beside the minimap, and the same buttons in a box in the
+-- Production Plus window. The active overlay's options (the wing) and its group list (EV.P)
+-- make one panel: left of the column, or floating under the window's box while the window is
+-- open (▾ / ▴ hides it there, the overlay stays on).
+GR.OM = { BTN = 28, PER = 4, TOP = 112, PAD_R = 14, GAP = 4 }
+-- Top-right corner of the options panel on screen (px), or nil when it shouldn't show.
+function GR.om_anchor(player)
+  local st = get_state(player.index)
+  local sc = player.display_scale or 1
+  local win = player.gui.screen[WINDOW]
+  if win and win.valid and st.om_box and st.om_box.valid then
+    if st.om_hide then return nil end
+    local l = win.location
+    return (l.x or l[1]) + (TG.TABLE_W + TG.CHROME_W - GR.OM.PAD_R) * sc, (l.y or l[2]) + GR.OM.TOP * sc
+  end
+  return nil
+end
+function GR.om_place(player)
+  local sc = player.display_scale or 1
+  local x, y = GR.om_anchor(player)
+  local wing = player.gui.screen[GR.OV.WING_NAME]
+  if wing and wing.valid then
+    wing.visible = x ~= nil
+    if x then
+      local k = wing.tags.k
+      local w = (k == "traffic" and GR.OV.TR_OPTS * GR.OV.BTN or k == "radius" and GR.OV.BTN or k == "rods" and GR.OV.BTN
+        or k == "heat" and (GR.OV.BTN + GR.HM.LEGEND_W + 4) or GR.OV.PMIN_W) + 4
+      wing.location = { math.floor(x - w * sc), math.floor(y) }
+      pcall(function() wing.bring_to_front() end)   -- floating over the window
+    end
+  end
+end
+-- The overlay column stays behind Production Plus's own windows: the game has no "send to
+-- back", so after the column is made the others come to the front again.
+function GR.ov_back(player)
+  local scr = player.gui.screen
+  for _, nm in ipairs({ EV.P.NAME, "pp_netwin", KIND.OVW, KIND.FC.WIN, WINDOW, "pp_settings", GR.OV.WING_NAME }) do
+    local el = scr[nm]
+    if el and el.valid then pcall(function() el.bring_to_front() end) end
+  end
+end
+
+-- The box in the window, under the planet list / Vanilla view / cog: 4 overlays a row, ▲ ▼ a
+-- row at a time, ▾ / ▴ shows or hides the floating options panel.
+function GR.om_box_build(parent, player, st)
+  local fl = parent.add { type = "flow", direction = "horizontal" }
+  fl.style.vertical_align = "center"
+  fl.style.horizontal_spacing = 2
+  fl.style.top_margin = 4
+  local push = fl.add { type = "empty-widget" }
+  push.style.horizontally_stretchable = true
+  st.om_box = fl
+  GR.om_box_fill(player, st)
+end
+function GR.om_box_fill(player, st)
+  local fl = st.om_box
+  if not (fl and fl.valid) then st.om_box = nil return end
+  local kids = fl.children
+  for i = #kids, 2, -1 do kids[i].destroy() end
+  if GR.ov_hidden(player) then return end
+  local O = GR.OM
+  local rows = math.ceil(#GR.OV.KINDS / O.PER)
+  st.om_row = math.max(1, math.min(rows, st.om_row or 1))
+  local ok, inset = pcall(fl.add, { type = "frame", style = "slot_button_deep_frame", direction = "horizontal" })
+  if not ok then inset = fl.add { type = "frame", style = "inside_deep_frame", direction = "horizontal" } end
+  inset.style.padding = 0
+  inset.style.height = O.BTN
+  inset.style.width = O.PER * O.BTN
+  local row = inset.add { type = "flow", direction = "horizontal" }
+  row.style.horizontal_spacing = 0
+  for i = (st.om_row - 1) * O.PER + 1, math.min(#GR.OV.KINDS, st.om_row * O.PER) do
+    GR.ov_button(row, player, st, GR.OV.KINDS[i], O.BTN)
+  end
+  local ar = fl.add { type = "flow", direction = "vertical" }
+  ar.style.vertical_spacing = 0
+  for _, d in ipairs({ -1, 1 }) do
+    local b = ar.add { type = "button", caption = d < 0 and "▲" or "▼", tags = { pp = "om_row", d = d },
+      tooltip = { "production-plus.om-row-tooltip" } }
+    b.style.width, b.style.height = 18, O.BTN / 2
+    b.style.padding, b.style.minimal_width, b.style.minimal_height = 0, 0, 0
+    b.style.font = "default-small"
+    b.enabled = (d < 0 and st.om_row > 1) or (d > 0 and st.om_row < rows)
+  end
+  local hb = fl.add { type = "button", caption = st.om_hide and "▾" or "▴", tags = { pp = "om_hide" },
+    tooltip = { st.om_hide and "production-plus.om-show-tooltip" or "production-plus.om-hide-tooltip" } }
+  hb.style.width, hb.style.height = 18, O.BTN
+  hb.style.padding, hb.style.minimal_width = 0, 0
+  hb.enabled = GR.ov_active(st) ~= nil
+end
+
+-- One overlay button. Greyed where it can't be used: Enemy bases on spore planets, Egg rafts
+-- elsewhere, Territories without demolishers, everything but Traffic outside the map.
+function GR.ov_button(parent, player, st, d, size)
+  local surface = player.surface
+  local rafts = GB.raft_world(surface)
+  local active = GR.ov_active(st)
+  local pending = storage.ov_wait and storage.ov_wait[player.index]
+  local real = d.k == "rafts" and "bases" or d.k
+  local on = (active == real or (pending and pending.k == real)) and ((d.k == "rafts") == (real == "bases" and rafts))
+  if d.k == "bases" and rafts then on = false end
+  local tip = { "", { "production-plus.ov-" .. d.k }, "\n", { "production-plus.ov-" .. d.k .. "-tooltip" } }
+  local ok, b = pcall(parent.add, { type = "sprite-button", style = on and "yellow_slot_button" or "slot_button",
+    sprite = pick_sprite(table.unpack(d.sprites)), tags = { pp = "ov", k = d.k }, tooltip = tip })
+  if not ok then
+    b = parent.add { type = "sprite-button", style = "slot_button", sprite = pick_sprite(table.unpack(d.sprites)),
+      tags = { pp = "ov", k = d.k }, tooltip = tip }
+    if on then pcall(function() b.toggled = true end) end
+  end
+  b.style.size = size
+  local why
+  if d.k == "bases" and rafts then why = "ov-off-rafts"
+  elseif d.k == "rafts" and not rafts then why = "ov-off-norafts"
+  elseif d.k == "territory" and not EV.has_territories(surface) then why = "ov-off-territory"
+  elseif d.k == "rods" and not GR.lr_planet(surface) then why = "ov-off-lightning"
+  elseif d.k == "heat" and not GR.hm_planet(surface) then why = "ov-off-heat" end
+  local away = GR.ov_away(player)
+  local act = GR.ov_active(st)
+  if not why and d.k ~= act then
+    if away or (d.k ~= "traffic" and player.controller_type ~= defines.controllers.remote) then why = "ov-tr-off-map" end
+  end
+  if why then
+    b.enabled = false
+    b.tooltip = { "", { "production-plus.ov-" .. d.k }, "\n[color=0.7,0.7,0.7]", { "production-plus." .. why }, "[/color]" }
+  end
+  return b
 end
 
 -- Overlays per page (slot 1 is the page slot) and how many pages.
@@ -10158,17 +11295,6 @@ function GR.ov_pages()
   return per, math.max(1, math.ceil(#GR.OV.KINDS / per))
 end
 
--- The slot an overlay's button is in on the current page (1 = the page slot when it's elsewhere).
-function GR.ov_slot_of(st, k)
-  local per = GR.ov_pages()
-  for i, d in ipairs(GR.OV.KINDS) do
-    if d.k == k then
-      if math.ceil(i / per) == (st.ov_page or 1) then return 1 + (i - ((st.ov_page or 1) - 1) * per) end
-      return 1
-    end
-  end
-  return 1
-end
 
 -- ‹ › on the page slot: pages, and ‹ on page 1 opens every overlay at once (› closes it).
 function GR.ov_page_click(player, st, d)
@@ -10185,49 +11311,6 @@ end
 
 -- Expanded: every overlay in a two-column grid, beside an area for the one that's on.
 GR.OV.EXP_NAME = "pp_overlay_exp"
-function GR.ov_exp_build(player, st, surface, active, pending, away, vert)
-  local f = player.gui.screen.add { type = "frame", name = GR.OV.EXP_NAME, direction = "horizontal" }
-  f.style.padding = 2
-  local rafts = GB.raft_world(surface)
-  -- map bar: rows as wide as the bar's slots under it, more rows going down
-  local dir = vert and "horizontal" or "vertical"
-  local ok, grid = pcall(f.add, { type = "frame", style = "slot_button_deep_frame", direction = dir })
-  if not ok then grid = f.add { type = "frame", style = "inside_deep_frame", direction = dir } end
-  grid.style.padding = 0
-  -- columns as tall as the panel's slots, filled top to bottom; the first column sits next to
-  -- the panel and more go further out (made right to left, since a flow lays out left to right)
-  local rows = GR.OV.SLOTS
-  local n = #GR.OV.KINDS
-  local cols = math.max(1, math.ceil(n / rows))
-  local colf = {}
-  if vert then
-    for c = cols, 1, -1 do
-      local fl = grid.add { type = "flow", direction = "vertical" }
-      fl.style.vertical_spacing = 0
-      colf[c] = fl
-    end
-  else
-    for c = 1, cols do
-      local fl = grid.add { type = "flow", direction = "horizontal" }
-      fl.style.horizontal_spacing = 0
-      colf[c] = fl
-    end
-  end
-  for i, d in ipairs(GR.OV.KINDS) do
-    local col = colf[math.ceil(i / rows)]
-    local on = active == d.k or (pending and pending.k == d.k)
-    local sprites, lk = d.sprites, d.k
-    if d.k == "bases" and rafts then sprites, lk = GB.RAFT_SPRITES, "rafts" end
-    local ok2, b = pcall(col.add, { type = "sprite-button", style = on and "yellow_slot_button" or "slot_button", sprite = pick_sprite(table.unpack(sprites)),
-      tags = { pp = "ov", k = d.k }, tooltip = { "", { "production-plus.ov-" .. lk }, "\n", { "production-plus.ov-" .. lk .. "-tooltip" } } })
-    if not ok2 then
-      b = col.add { type = "sprite-button", style = "slot_button", sprite = pick_sprite(table.unpack(sprites)), tags = { pp = "ov", k = d.k } }
-    end
-    b.style.size = GR.OV.BTN
-    if d.k == "territory" then b.enabled = EV.has_territories(surface) end
-    if away and d.k ~= "traffic" then b.enabled = false end
-  end
-end
 
 -- Columns the expanded grid takes.
 function GR.ov_exp_cols() return math.max(1, math.ceil(#GR.OV.KINDS / GR.OV.SLOTS)) end
@@ -10245,14 +11328,6 @@ GR.OV.BAR.H = GR.OV.BTN + 4 + 3                    -- 2 px padding plus the fram
 GR.OV.BAR.SHIFT = -2.5
 GR.OV.BAR.SLOT0 = (GR.OV.BAR.W - GR.OV.SLOTS * GR.OV.BTN) / 2   -- the buttons are centred in it
 GR.OV.TUCK = 2    -- px the world-view option box reaches under the column (its border hides there; measured in game)
-function GR.ov_wing(parent, side)
-  local w = parent.add { type = "frame", direction = "vertical" }
-  w.style.padding = 2
-  pcall(function()
-    if side == "right" then w.style.right_margin = -GR.OV.OVERLAP else w.style.top_margin = -GR.OV.OVERLAP end
-  end)
-  return w
-end
 
 -- Power producers / consumers: smallest group shown, typed in MW or stepped by 5.
 GR.OV.PMIN_W = 210   -- width of that block, for placing the world-view column
@@ -10381,56 +11456,9 @@ function GR.ov_place(player, f)
     local x, y = l.x or l[1], l.y or l[2]
     f.location = { x + math.floor(dx * sc), y + math.floor(dy * sc) }
   end
-  GR.ov_place_exp(player, f)
-  local wing = player.gui.screen[GR.OV.WING_NAME]
-  if wing and wing.valid then
-    local l = f.location
-    local x, y = l.x or l[1], l.y or l[2]
-    local k = wing.tags.k
-    local slot = GR.ov_slot_of(get_state(player.index), k)
-    if f.tags.mode == "world" then
-      -- level with its slot, its right edge tucked under the column
-      local top = (GR.ov_has_collapse(player) and 20 or 0) + (slot - 1) * GR.OV.BTN
-      local w = (k == "traffic" and GR.OV.TR_OPTS * GR.OV.BTN or GR.OV.PMIN_W) + 4
-      local wx, wy = GR.ov_offset(player, "wcol")
-      local ex = player.gui.screen[GR.OV.EXP_NAME]
-      local shift = (ex and ex.valid) and (GR.ov_exp_cols() * GR.OV.BTN + 6) or 0
-      wing.location = { math.floor(x - (w + shift - GR.OV.TUCK - wx) * sc), math.floor(y + (top + wy) * sc) }
-    else
-      -- map bar: under the bar, its top tucked under the bar's bottom edge; the traffic
-      -- tools line up with the traffic slot, the Min/Max box is centred
-      local B = GR.OV.BAR
-      local wx
-      if k == "traffic" then
-        wx = x + (B.SLOT0 + (slot - 1) * GR.OV.BTN - B.INSET) * sc
-      else
-        wx = x + (B.W - (GR.OV.PMIN_W + 2 * B.INSET)) / 2 * sc
-      end
-      local ox, oy = GR.ov_offset(player, "wbar")
-      local ex = player.gui.screen[GR.OV.EXP_NAME]
-      local down = (ex and ex.valid) and (GR.ov_exp_cols() * GR.OV.BTN + 6) or 0
-      wing.location = { math.floor(wx + ox * sc), math.floor(y + (B.H - B.TUCK + down + oy) * sc) }
-    end
-  end
+  GR.om_place(player)
 end
 
-function GR.ov_place_exp(player, f)
-  local ex = player.gui.screen[GR.OV.EXP_NAME]
-  if not (ex and ex.valid) then return end
-  local sc = player.display_scale or 1
-  local l = f.location
-  local x, y = l.x or l[1], l.y or l[2]
-  local w = GR.ov_exp_cols() * GR.OV.BTN + 4 + 2
-  if f.tags.mode == "world" then
-    local ox, oy = GR.ov_offset(player, "ecol")
-    ex.location = { math.floor(x - (w - 2 - ox) * sc), math.floor(y + ((GR.ov_has_collapse(player) and 20 or 0) + oy) * sc) }
-  else
-    -- map bar: under the bar, lined up with its slots (the option boxes hang under this)
-    local B = GR.OV.BAR
-    local ox, oy = GR.ov_offset(player, "ebar")
-    ex.location = { math.floor(x + (B.SLOT0 - B.INSET - 2 + ox) * sc), math.floor(y + (B.H - B.TUCK + 6 + oy) * sc) }
-  end
-end
 
 function GR.ov_place_base(player, f)
   GR.ov_place_base0(player, f)
@@ -10451,7 +11479,7 @@ function GR.ov_place_base0(player, f)
   elseif f.tags.mode == "world" then
     local M = GR.OV.MINI
     local act = GR.ov_active(get_state(player.index))
-    local w = GR.OV.BTN + 4
+    local w = GR.OV.BTN + 4 + (get_state(player.index).ov_drawer_w or 0)
     -- (the option box is a separate element: the column's place doesn't depend on it)
     f.location = { math.floor(res.width - (M.RIGHT + M.W + M.GAP + w) * sc), math.floor(M.TOP * sc) }
   else
@@ -10460,181 +11488,6 @@ function GR.ov_place_base0(player, f)
   end
 end
 
--- UI Tuning section of the settings window: subgroups by where the setting shows.
-function GR.ui_tuning(player, st, inner, LW, gscale_row)
-  local shown = not GR.ov_hidden(player)
-  local col_on = GR.ov_column(player)
-  local N = GR.OV.NUDGE
-  local box = inner.add { type = "flow", direction = "vertical" }
-  box.style.left_padding = 8
-  box.style.vertical_spacing = 4
-  local function sub(key)
-    local hd = box.add { type = "label", caption = { "production-plus.tun-" .. key }, tooltip = { "production-plus.tun-" .. key .. "-tooltip" } }
-    hd.style.font = "default-bold"
-    hd.style.top_margin = 4
-    local t = box.add { type = "table", column_count = 2 }
-    t.style.horizontal_spacing = 16
-    t.style.vertical_spacing = 6
-    t.style.left_padding = 8
-    t.style.column_alignments[1] = "middle-left"
-    t.style.column_alignments[2] = "middle-left"
-    return t
-  end
-  local function label(t, key, w)
-    local l = t.add { type = "label", caption = { "production-plus." .. key }, tooltip = { "production-plus." .. key .. "-tooltip" } }
-    l.style.width = w or (LW - 8)
-    return l
-  end
-  local function nudge(t, which, key, live)
-    label(t, key)
-    local orow = t.add { type = "flow", direction = "horizontal" }
-    orow.style.vertical_align = "center"
-    orow.style.horizontal_spacing = 2
-    local dx, dy = GR.ov_offset(player, which)
-    for _, a in ipairs({ { "◀", -1, 0 }, { "▲", 0, -1 }, { "▼", 0, 1 }, { "▶", 1, 0 } }) do
-      local b = orow.add { type = "button", caption = a[1], tags = { pp = "ov_nudge", which = which, dx = a[2], dy = a[3] },
-        tooltip = { "production-plus.ov-nudge-tooltip" } }
-      b.style.width = 28
-      b.style.minimal_width = 0
-      b.style.padding = 0
-      b.enabled = live and ((a[2] < 0 and dx > -N.MAX_X) or (a[2] > 0 and dx < N.MAX_X) or (a[3] < 0 and dy > -N.MAX_Y) or (a[3] > 0 and dy < N.MAX_Y))
-    end
-    local ol = orow.add { type = "label", caption = string.format("%d, %d", dx, dy), tooltip = { "production-plus." .. key .. "-tooltip" } }
-    ol.style.width = 70
-    ol.style.horizontal_align = "center"
-    if not live then ol.style.font_color = CLR.LABEL end
-    local rb = orow.add { type = "button", caption = { "production-plus.ov-offset-reset" }, tags = { pp = "ov_nudge", which = which, reset = true },
-      tooltip = { "production-plus.ov-offset-reset-tooltip" } }
-    rb.style.width = 60
-    rb.style.minimal_width = 0
-    rb.enabled = live and (dx ~= 0 or dy ~= 0)
-  end
-  local function stepper(t, key, value, text, tags_minus, tags_plus, can_minus, can_plus, live)
-    label(t, key)
-    local r = t.add { type = "flow", direction = "horizontal" }
-    r.style.vertical_align = "center"
-    r.style.horizontal_spacing = 4
-    local minus = r.add { type = "button", caption = "-", tags = tags_minus, tooltip = { "production-plus.tun-step-tooltip" } }
-    minus.style.width = 28
-    minus.enabled = live and can_minus
-    local l = r.add { type = "label", caption = text, tooltip = { "production-plus." .. key .. "-tooltip" } }
-    l.style.width = 60
-    l.style.horizontal_align = "center"
-    if not live then l.style.font_color = CLR.LABEL end
-    local plus = r.add { type = "button", caption = "+", tags = tags_plus, tooltip = { "production-plus.tun-step-tooltip" } }
-    plus.style.width = 28
-    plus.enabled = live and can_plus
-  end
-  local function size_row(t, which, live)
-    local v = GR.ov_size(player, which)
-    stepper(t, "tun-size", v, v .. " px", { pp = "ov_size", which = which, dir = -1 }, { pp = "ov_size", which = which, dir = 1 },
-      v > GR.OV.SIZE.MIN, v < GR.OV.SIZE.MAX, live)
-  end
-
-  -- Loadouts: load a slot, or save the current values over one (asks when it isn't empty)
-  do
-    local cur = GR.tun_current(player, st.gscale_now or 100)
-    local t = sub("loadouts")
-    local ll = t.add { type = "label", caption = { "production-plus.tun-load" }, tooltip = { "production-plus.tun-load-tooltip" } }
-    ll.style.width = LW - 8
-    local r = t.add { type = "flow", direction = "horizontal" }
-    r.style.vertical_align = "center"
-    r.style.horizontal_spacing = 2
-    for i = 1, GR.LOADOUTS do
-      local lo = GR.tun_get(player, i)
-      local on = lo and GR.tun_same(cur, lo)
-      local b = r.add { type = "button", style = on and "yellow_slot_button" or "slot_button", caption = tostring(i), tags = { pp = "ui_load", i = i },
-        tooltip = lo and { "", { "production-plus.tun-load-n", i }, "\n", GR.tun_desc(lo) } or { "production-plus.tun-load-empty", i } }
-      b.style.size = 28
-      b.style.padding = 0
-      b.enabled = lo ~= nil
-    end
-    local sl = t.add { type = "label", caption = { "production-plus.tun-save" }, tooltip = { "production-plus.tun-save-tooltip" } }
-    sl.style.width = LW - 8
-    local r2 = t.add { type = "flow", direction = "horizontal" }
-    r2.style.vertical_align = "center"
-    r2.style.horizontal_spacing = 2
-    if st.tun_save_ask then
-      local q = r2.add { type = "label", caption = { "production-plus.tun-save-ask", st.tun_save_ask } }
-      q.style.font = "default-bold"
-      q.style.right_margin = 6
-      local yes = r2.add { type = "button", style = "confirm_button", caption = { "production-plus.tun-save-yes" }, tags = { pp = "ui_save", i = st.tun_save_ask, sure = true } }
-      yes.style.minimal_width = 0
-      local no = r2.add { type = "button", caption = { "production-plus.tun-reset-no" }, tags = { pp = "ui_save_cancel" } }
-      no.style.minimal_width = 0
-    else
-      for i = 1, GR.LOADOUTS do
-        local b = r2.add { type = "button", style = "slot_button", caption = tostring(i), tags = { pp = "ui_save", i = i },
-          tooltip = { "production-plus.tun-save-n", i } }
-        b.style.size = 28
-        b.style.padding = 0
-      end
-    end
-  end
-  -- Production window
-  do
-    local t = sub("window")
-    gscale_row(t)
-    local mw, mh = TG.max_pct(player)
-    for _, d in ipairs({ { "w", "pp-win-w", TG.SIZE.MIN_W, mw }, { "h", "pp-win-h", TG.SIZE.MIN_H, mh } }) do
-      local v = TG.pct(player, d[2])
-      local r = t.add { type = "label", caption = { "production-plus.tun-win-" .. d[1] }, tooltip = { "production-plus.tun-win-" .. d[1] .. "-tooltip" } }
-      r.style.width = LW - 8
-      local row = t.add { type = "flow", direction = "horizontal" }
-      row.style.vertical_align = "center"
-      row.style.horizontal_spacing = 4
-      local minus = row.add { type = "button", caption = "-", tags = { pp = "win_size", k = d[1], dir = -1 }, tooltip = { "production-plus.tun-pct-tooltip" } }
-      minus.style.width = 28
-      minus.enabled = v > d[3]
-      local l = row.add { type = "label", caption = v .. "%", tooltip = { "production-plus.tun-win-" .. d[1] .. "-tooltip" } }
-      l.style.width = 60
-      l.style.horizontal_align = "center"
-      local plus = row.add { type = "button", caption = "+", tags = { pp = "win_size", k = d[1], dir = 1 }, tooltip = { "production-plus.tun-pct-tooltip" } }
-      plus.style.width = 28
-      plus.enabled = v < d[4]
-    end
-  end
-  -- Overlay panel: map view (the bar; not shown while "Beside minimap" is on)
-  local live_bar = shown and not col_on
-  local t = sub("bar")
-  size_row(t, "bar", live_bar)
-  local bw = GR.ov_barw(player)
-  stepper(t, "tun-barw", bw, string.format("%+d px", bw), { pp = "ov_barw", dir = -1 }, { pp = "ov_barw", dir = 1 },
-    bw > GR.OV.BARW.MIN, bw < GR.OV.BARW.MAX, live_bar)
-  nudge(t, "bar", "tun-panel-bar", live_bar)
-  nudge(t, "wbar", "tun-box-bar", live_bar)
-  nudge(t, "ebar", "tun-exp-bar", live_bar)
-  -- Overlay panel: beside the minimap
-  t = sub("col")
-  size_row(t, "col", shown)
-  nudge(t, "col", "tun-panel-col", shown)
-  nudge(t, "wcol", "tun-box-col", shown)
-  nudge(t, "ecol", "tun-exp-col", shown)
-  -- Overlay panel: map closed (traffic kept on)
-  t = sub("out")
-  size_row(t, "out", shown)
-  nudge(t, "out", "tun-panel-out", shown)
-
-  local rr = box.add { type = "flow", direction = "horizontal" }
-  rr.style.top_margin = 4
-  local push = rr.add { type = "empty-widget" }
-  push.style.horizontally_stretchable = true
-  if st.tun_confirm then
-    -- second step: ask before wiping every tuning value
-    local q = rr.add { type = "label", caption = { "production-plus.tun-reset-ask" } }
-    q.style.font = "default-bold"
-    q.style.right_margin = 6
-    local yes = rr.add { type = "button", style = "red_button", caption = { "production-plus.tun-reset-yes" }, tags = { pp = "ui_reset_all", sure = true },
-      tooltip = { "production-plus.tun-reset-all-tooltip" } }
-    yes.style.minimal_width = 0
-    local no = rr.add { type = "button", caption = { "production-plus.tun-reset-no" }, tags = { pp = "ui_reset_cancel" } }
-    no.style.minimal_width = 0
-  else
-    local ra = rr.add { type = "button", caption = { "production-plus.tun-reset-all" }, tags = { pp = "ui_reset_all" },
-      tooltip = { "production-plus.tun-reset-all-tooltip" } }
-    ra.style.minimal_width = 0
-  end
-end
 
 -- Every UI Tuning value back to its default.
 GR.TUNING_INTS = { "pp-ov-dx", "pp-ov-dy", "pp-ov-mx", "pp-ov-my", "pp-ov-ox", "pp-ov-oy",
@@ -10729,6 +11582,993 @@ function GR.ov_tick(tick)
       else GR.ov_place(player, f) end
     elseif f and f.valid then
       GR.ov_close(player)
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Power radius overlay (0.4.6): every pole's supply area on screen, merged into one shape per
+-- electric network in that network's colour; networks with no power right now in orange.
+-- All drawn faint. Pin (Keep) keeps it on outside the map, drawn around you in player view.
+---------------------------------------------------------------------------
+GR.PR = { EVERY = 30, MOVE = 0.2, CELLS = 240, MAX_OBJ = 4000, FILL = 0.1, EDGE = 0.3, OFF_FILL = 0.2,
+  PALETTE = { { 0.31, 0.56, 0.85 }, { 0.36, 0.75, 0.45 }, { 0.72, 0.45, 0.9 }, { 0.3, 0.78, 0.78 },
+    { 0.9, 0.45, 0.6 }, { 0.75, 0.75, 0.35 }, { 0.55, 0.6, 0.95 }, { 0.5, 0.85, 0.6 } },
+  OFF = { 1, 0.55, 0.12 }, SPR = 12, SPR_A = 0.3 }   -- SPR_A: how strong the blue is (overlaps: once more on top)   -- (SPR: the supply-area picture's size in px)
+function GR.pr_away(player, st)
+  if not (st and st.pr_map and st.pr_map.keep and player and player.valid) then return false end
+  return player.controller_type ~= defines.controllers.remote
+end
+function GR.pr_open(player, st)
+  st.pr_map = { surface = player.surface.name, objs = {} }
+  storage.pr_players = storage.pr_players or {}
+  storage.pr_players[player.index] = true
+  GR.pr_draw(player, st)
+  GR.ov_refresh(player)
+end
+function GR.pr_clear(st)
+  local m = st.pr_map
+  if not m then return end
+  for _, o in ipairs(m.objs or {}) do if o.valid then o.destroy() end end
+  m.objs = {}
+end
+function GR.pr_finish(player, st)
+  if not (st and st.pr_map) then return end
+  GR.pr_clear(st)
+  st.pr_map = nil
+  if storage.pr_players and player then storage.pr_players[player.index] = nil end
+  if player and player.valid then GR.ov_refresh(player) end
+end
+-- the drawer: one button, Keep (stay on outside the map)
+function GR.pr_opts(parent, st, dir)
+  local ok2, col = pcall(parent.add, { type = "frame", style = "slot_button_deep_frame", direction = dir })
+  if not ok2 then col = parent.add { type = "frame", style = "inside_deep_frame", direction = dir } end
+  col.style.padding = 0
+  local on = st.pr_map and st.pr_map.keep
+  local okb, b = pcall(col.add, { type = "sprite-button", style = on and "yellow_slot_button" or "slot_button",
+    sprite = pick_sprite("utility/pin", "utility/track_button", "utility/questionmark"), tags = { pp = "pr_keep" },
+    tooltip = { "", { "production-plus.ov-pr_keep" }, "\n", { "production-plus.ov-pr_keep-tooltip" } } })
+  if okb then b.style.size = GR.OV.BTN end
+end
+-- what's on screen (tiles), from where the player looks and how far zoomed out
+function GR.pr_view(player)
+  local p, z, res = player.position, player.zoom or 1, player.display_resolution
+  local hw, hh = res.width / (64 * z), res.height / (64 * z)
+  return p.x - hw, p.y - hh, p.x + hw, p.y + hh
+end
+-- networks with no power right now: nothing made over the last 5 s
+function GR.pr_powered(pole, cache)
+  local id = pole.electric_network_id
+  if not id then return false end
+  local v = cache[id]
+  if v ~= nil then return v end
+  v = false
+  pcall(function()
+    local stats = pole.electric_network_statistics
+    local idx = defines.flow_precision_index.five_seconds
+    for name in pairs(stats.output_counts) do
+      if stats.get_flow_count { name = name, category = "output", precision_index = idx, count = false } > 0 then v = true break end
+    end
+  end)
+  cache[id] = v
+  return v
+end
+function GR.pr_draw(player, st)
+  local m = st.pr_map
+  if not m then return end
+  GR.pr_clear(st)
+  local surface = player.surface
+  m.surface = surface.name
+  local x0, y0, x1, y1 = GR.pr_view(player)
+  m.view = { x0, y0, x1, y1 }
+  local mode
+  pcall(function() mode = player.render_mode end)
+  local rm = (player.controller_type == defines.controllers.remote and mode == defines.render_mode.chart) and "chart" or "game"
+  m.rm = rm
+  -- a grid over the view: cells of 1 tile, coarser when zoomed far out
+  local P = GR.PR
+  local c = math.max(1, math.ceil(math.max(x1 - x0, y1 - y0) / P.CELLS))
+  local gx0, gy0 = math.floor(x0 / c) * c, math.floor(y0 / c) * c
+  local W, H = math.ceil((x1 - gx0) / c) + 1, math.ceil((y1 - gy0) / c) + 1
+  local grid = {}   -- [row * W + col] = network key ("n<id>" / "off")
+  local cnt = {}    -- [row * W + col] = how many poles supply it
+  local poles = surface.find_entities_filtered { type = "electric-pole", force = player.force,
+    area = { { x0 - 32, y0 - 32 }, { x1 + 32, y1 + 32 } } }
+  local pw, colour = {}, {}
+  for _, pole in ipairs(poles) do
+    if pole.valid then
+      local d = 0
+      pcall(function() d = pole.prototype.get_supply_area_distance(pole.quality) end)
+      if d > 0 then
+        local id = pole.electric_network_id or 0
+        local key = GR.pr_powered(pole, pw) and ("n" .. id) or "off"
+        if key ~= "off" and not colour[key] then colour[key] = P.PALETTE[(id % #P.PALETTE) + 1] end
+        local pp = pole.position
+        local ca = math.max(0, math.floor((pp.x - d - gx0) / c))
+        local cb = math.min(W - 1, math.ceil((pp.x + d - gx0) / c) - 1)
+        local ra = math.max(0, math.floor((pp.y - d - gy0) / c))
+        local rb = math.min(H - 1, math.ceil((pp.y + d - gy0) / c) - 1)
+        for r = ra, rb do
+          local base = r * W
+          for cc = ca, cb do
+            local i = base + cc
+            if grid[i] == nil or (grid[i] == "off" and key ~= "off") then grid[i] = key end
+            cnt[i] = (cnt[i] or 0) + 1
+          end
+        end
+      end
+    end
+  end
+  local function col(key, a)
+    local k = key == "off" and P.OFF or colour[key]
+    return { k[1] * a, k[2] * a, k[3] * a, a }   -- (colours are premultiplied)
+  end
+  local objs, n = m.objs, 0
+  local players = { player }
+  local function add(o) n = n + 1; objs[n] = o end
+  -- runs along each row of what get(i) returns, merged down while the run below is the same
+  local function sweep(get, emit)
+    local open = {}
+    for r = 0, H - 1 do
+      local now = {}
+      local cc = 0
+      while cc < W do
+        local key = get(r * W + cc)
+        if key then
+          local a = cc
+          while cc + 1 < W and get(r * W + cc + 1) == key do cc = cc + 1 end
+          local k = a .. ":" .. cc .. ":" .. key
+          local run = open[k]
+          if run then open[k] = nil else run = { a = a, b = cc, key = key, r = r } end
+          now[k] = run
+        end
+        cc = cc + 1
+      end
+      for _, run in pairs(open) do emit(run, r - 1) end
+      open = now
+    end
+    for _, run in pairs(open) do emit(run, H - 1) end
+  end
+  local function sprite_over(lx, ty, rx, by)
+    -- (drawn see-through, like the game's own: the picture alone is solid)
+    local a = P.SPR_A
+    add(rendering.draw_sprite { sprite = "pp-supply-area", tint = { a, a, a, a }, target = { (lx + rx) / 2, (ty + by) / 2 },
+      x_scale = (rx - lx) * 32 / GR.PR.SPR, y_scale = (by - ty) * 32 / GR.PR.SPR, render_layer = "radius-visualization",
+      surface = surface, players = players, render_mode = rm })
+  end
+  sweep(function(i) return grid[i] end, function(run, r_end)
+    if n >= P.MAX_OBJ then return end
+    local lx, ty, rx, by = gx0 + run.a * c, gy0 + run.r * c, gx0 + (run.b + 1) * c, gy0 + (r_end + 1) * c
+    if run.key == "off" then
+      add(rendering.draw_rectangle { color = col(run.key, P.OFF_FILL), filled = true, left_top = { lx, ty }, right_bottom = { rx, by },
+        surface = surface, players = players, draw_on_ground = true, render_mode = rm })
+    else
+      sprite_over(lx, ty, rx, by)   -- the game's own supply-area picture (its blue, at its strength)
+    end
+  end)
+  -- Overlap: where two or more poles supply the same spot, the picture once more on top, so it
+  -- reads a little darker (one shade, however many poles)
+  do
+    sweep(function(i) local k = grid[i]; return k and k ~= "off" and (cnt[i] or 0) >= 2 and "o" or nil end, function(run, r_end)
+      if n >= P.MAX_OBJ then return end
+      sprite_over(gx0 + run.a * c, gy0 + run.r * c, gx0 + (run.b + 1) * c, gy0 + (r_end + 1) * c)
+    end)
+  end
+  -- edges: where a cell's neighbour belongs to something else, in runs
+  local function edge(key, ax, ay, bx, by)
+    if n >= P.MAX_OBJ then return end
+    add(rendering.draw_line { color = col(key, P.EDGE), width = 1, from = { gx0 + ax * c, gy0 + ay * c }, to = { gx0 + bx * c, gy0 + by * c },
+      surface = surface, players = players, draw_on_ground = true, render_mode = rm })
+  end
+  for r = 0, H do
+    local cc = 0
+    while cc < W do
+      local up, dn = r > 0 and grid[(r - 1) * W + cc] or nil, r < H and grid[r * W + cc] or nil
+      if up ~= dn then
+        local key = dn or up
+        local a = cc
+        while cc + 1 < W do
+          local u2, d2 = r > 0 and grid[(r - 1) * W + cc + 1] or nil, r < H and grid[r * W + cc + 1] or nil
+          if u2 == up and d2 == dn then cc = cc + 1 else break end
+        end
+        edge(key, a, r, cc + 1, r)
+      end
+      cc = cc + 1
+    end
+  end
+  for cc = 0, W do
+    local r = 0
+    while r < H do
+      local lf, rt = cc > 0 and grid[r * W + cc - 1] or nil, cc < W and grid[r * W + cc] or nil
+      if lf ~= rt then
+        local key = rt or lf
+        local a = r
+        while r + 1 < H do
+          local l2, r2 = cc > 0 and grid[(r + 1) * W + cc - 1] or nil, cc < W and grid[(r + 1) * W + cc] or nil
+          if l2 == lf and r2 == rt then r = r + 1 else break end
+        end
+        edge(key, cc, a, cc, r + 1)
+      end
+      r = r + 1
+    end
+  end
+  m.t = game.tick
+end
+function GR.pr_tick(tick)
+  local pp = storage.pr_players
+  if not (pp and next(pp)) then return end
+  for index in pairs(pp) do
+    local player = game.get_player(index)
+    local st = player and get_state(index)
+    local m = st and st.pr_map
+    if not (m and player.connected) then
+      if st then GR.pr_clear(st); st.pr_map = nil end
+      pp[index] = nil
+    elseif player.controller_type ~= defines.controllers.remote and not m.keep then
+      GR.pr_finish(player, st)
+    else
+      -- redraw when the view moved or zoomed a fair way, the view mode changed, or now and then
+      local x0, y0, x1, y1 = GR.pr_view(player)
+      local v = m.view
+      local w = x1 - x0
+      local mode
+      pcall(function() mode = player.render_mode end)
+      local rm = (player.controller_type == defines.controllers.remote and mode == defines.render_mode.chart) and "chart" or "game"
+      local moved = not v or math.abs(x0 - v[1]) > w * GR.PR.MOVE or math.abs(y0 - v[2]) > w * GR.PR.MOVE
+        or math.abs(w - (v[3] - v[1])) > w * GR.PR.MOVE or rm ~= m.rm or m.surface ~= player.surface.name
+      if moved or (tick - (m.t or 0) >= GR.PR.EVERY * 4) then GR.pr_draw(player, st) end
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Lightning rod radius overlay: every lightning rod / collector's protection circle, merged
+-- into one area in an even teal (overlaps don't darken). Worked out per map chunk around the
+-- view (charted chunks only), a few chunks a tick; Keep leaves it on outside the map.
+---------------------------------------------------------------------------
+GR.LR = { COST_PER_TICK = 1500, CAP = { 0, 2, 4, 7, 10, 14, 18, 23, 28, 34, 40, 47 }, C = 32, MAX_BLOCKS = 600, CHECK = 600,
+  PER_TICK = 200, TESTS = 200, B = 64, COLOR = { 0.35, 0.67, 0.73 }, A = 0.3, DEF_R = 15 }
+-- planets that get lightning
+function GR.lr_planet(surface)
+  if not (surface and surface.valid) then return false end
+  -- (the planet's lightning data isn't always readable at runtime: Fulgora by name, and any
+  -- planet that already has a lightning rod or collector on it)
+  local yes = false
+  pcall(function() yes = surface.planet ~= nil and surface.planet.prototype.lightning_properties ~= nil end)
+  if yes then return true end
+  if surface.planet and surface.planet.name == "fulgora" then return true end
+  -- (a planet with none searches the whole surface: looked up once a minute)
+  storage.pp_lr_has = storage.pp_lr_has or {}
+  local c = storage.pp_lr_has[surface.name]
+  if c and game.tick - c.t < 3600 then return c.yes end
+  local n = 0
+  pcall(function() n = surface.count_entities_filtered { type = "lightning-attractor", limit = 1 } end)
+  storage.pp_lr_has[surface.name] = { t = game.tick, yes = n > 0 }
+  return n > 0
+end
+function GR.lr_away(player, st)
+  if not (st and st.lr_map and st.lr_map.keep and player and player.valid) then return false end
+  return player.controller_type ~= defines.controllers.remote
+end
+function GR.lr_open(player, st)
+  st.lr_map = { surface = player.surface.name, objs = {} }
+  storage.lr_players = storage.lr_players or {}
+  storage.lr_players[player.index] = true
+  GR.lr_draw(player, st)
+  GR.ov_refresh(player)
+end
+-- what's drawn for one key: a list of shapes (older saves kept a single shape)
+function GR.lr_list(l)
+  if type(l) == "table" and not l.object_name then return l end
+  return { l }
+end
+function GR.lr_clear(st)
+  local m = st.lr_map
+  if not m then return end
+  for _, o in ipairs(m.objs or {}) do if o.valid then o.destroy() end end
+  for _, l in pairs(m.drawn or {}) do for _, o in ipairs(GR.lr_list(l)) do if o.valid then o.destroy() end end end
+  m.objs, m.drawn, m.queue = {}, {}, {}
+end
+function GR.lr_finish(player, st)
+  if not (st and st.lr_map) then return end
+  GR.lr_clear(st)
+  st.lr_map = nil
+  if storage.lr_players and player then storage.lr_players[player.index] = nil end
+  if player and player.valid then GR.ov_refresh(player) end
+end
+-- the drawer: Keep, and the cell size ‹ ¼ ›
+function GR.lr_opts(parent, st, dir)
+  local ok2, col = pcall(parent.add, { type = "frame", style = "slot_button_deep_frame", direction = dir })
+  if not ok2 then col = parent.add { type = "frame", style = "inside_deep_frame", direction = dir } end
+  col.style.padding = 0
+  local on = st.lr_map and st.lr_map.keep
+  local okb, b = pcall(col.add, { type = "sprite-button", style = on and "yellow_slot_button" or "slot_button",
+    sprite = pick_sprite("utility/pin", "utility/track_button", "utility/questionmark"), tags = { pp = "lr_keep" },
+    tooltip = { "", { "production-plus.ov-pr_keep" }, "\n", { "production-plus.ov-lr_keep-tooltip" } } })
+  if okb then b.style.size = GR.OV.BTN end
+end
+-- a rod's protection radius (tiles): the first number of its "Range: 25 + 10" (the second is
+-- quality's bonus, added when the game gives it); known ones by name when it can't be read
+GR.LR.R_BY_NAME = { ["lightning-rod"] = 15, ["lightning-collector"] = 25 }
+function GR.lr_radius(e)
+  local base = GR.LR.R_BY_NAME[e.name]
+  local r
+  for _, f in ipairs({ "lightning_attractor_range", "range_elongation" }) do
+    if not r then pcall(function() local v = e.prototype[f]; if type(v) == "number" and v > 0 then r = v end end) end
+  end
+  if base and (not r or r < base) then r = base end
+  return r or GR.LR.DEF_R
+end
+-- The rods are read once (and again when they change, checked every 10 s, or you change
+-- planet); only the chunks around the view are drawn. Map / world view just moves the drawings over.
+function GR.lr_mode(player)
+  local mode
+  pcall(function() mode = player.render_mode end)
+  return (player.controller_type == defines.controllers.remote and mode == defines.render_mode.chart) and "chart" or "game"
+end
+function GR.lr_rods(surface, force)
+  local rods, sig = {}, 0
+  -- your own rods only (Fulgora's ruins are attractors too, thousands of them)
+  for _, e in ipairs(surface.find_entities_filtered { type = "lightning-attractor", force = force }) do
+    if e.valid then
+      local p = e.position
+      local r = GR.lr_radius(e)
+      rods[#rods + 1] = { x = p.x, y = p.y, r = r }
+      sig = sig + p.x * 3.1 + p.y * 7.7 + r
+    end
+  end
+  return rods, #rods .. ":" .. string.format("%.2f", sig)
+end
+function GR.lr_draw(player, st)
+  local m = st.lr_map
+  if not m then return end
+  GR.lr_clear(st)
+  local surface = player.surface
+  m.surface = surface.name
+  m.v = 6
+  m.rm = GR.lr_mode(player)
+  m.t = game.tick
+  local rods, sig = GR.lr_rods(surface, player.force)
+  m.sig = sig
+  local L = GR.LR
+  local a = L.A
+  m.color = { L.COLOR[1] * a, L.COLOR[2] * a, L.COLOR[3] * a, a }
+  -- rods by 64-tile bucket; the pairs close enough to join, bucketed by their middle
+  local B = L.B
+  local bk = {}
+  for i, r in ipairs(rods) do
+    local k = math.floor(r.x / B) .. "," .. math.floor(r.y / B)
+    bk[k] = bk[k] or {}
+    table.insert(bk[k], i)
+  end
+  -- a circle wholly inside another adds nothing: left out
+  local inside = {}
+  for i, r in ipairs(rods) do
+    local bx, by = math.floor(r.x / B), math.floor(r.y / B)
+    for dx = -1, 1 do
+      for dy = -1, 1 do
+        for _, j in ipairs(bk[(bx + dx) .. "," .. (by + dy)] or {}) do
+          local o = rods[j]
+          if j ~= i and o.r >= r.r and not inside[j] then
+            local d = math.sqrt((o.x - r.x) ^ 2 + (o.y - r.y) ^ 2)
+            if d + r.r <= o.r and (d > 0 or o.r > r.r or j < i) then inside[i] = true break end
+          end
+        end
+        if inside[i] then break end
+      end
+      if inside[i] then break end
+    end
+  end
+  m.inside = inside
+  local maxr = 0
+  for _, r in ipairs(rods) do if r.r > maxr then maxr = r.r end end
+  m.maxr = maxr
+  m.rods, m.bk = rods, bk
+  m.drawn, m.queue, m.win = {}, {}, nil
+  GR.lr_view(player, st)
+end
+-- Only what's around the view is kept drawn (thousands of big see-through shapes, even off
+-- screen, slow every frame): the view plus one chunk all round; moving past half a chunk
+-- queues what came in and removes what went away.
+function GR.lr_view(player, st)
+  local m = st.lr_map
+  if not (m and m.rods) then return end
+  local L = GR.LR
+  local x0, y0, x1, y1 = GR.pr_view(player)
+  local w = m.win
+  if w and x0 >= w.ix0 and y0 >= w.iy0 and x1 <= w.ix1 and y1 <= w.iy1 then return end
+  local vw, vh = x1 - x0, y1 - y0
+  local C = L.C
+  -- the view plus one block all round; redone once it's moved half a block past that
+  w = { x0 = x0 - C, y0 = y0 - C, x1 = x1 + C, y1 = y1 + C,
+    ix0 = x0 - C / 2, iy0 = y0 - C / 2, ix1 = x1 + C / 2, iy1 = y1 + C / 2 }
+  m.win = w
+  local span = math.max(vw, vh)
+  m.h = span <= 400 and 1 or 2    -- line spacing of the merged areas
+  local want = {}
+  local chunks = {}
+  local surface = game.surfaces[m.surface]
+  local force = player.force
+  local cxm, cym = (x0 + x1) / 2, (y0 + y1) / 2
+  local cand = {}
+  for bx = math.floor(w.x0 / C), math.floor(w.x1 / C) do
+    for by = math.floor(w.y0 / C), math.floor(w.y1 / C) do
+      cand[#cand + 1] = { bx, by, ((bx + 0.5) * C - cxm) ^ 2 + ((by + 0.5) * C - cym) ^ 2 }
+    end
+  end
+  -- zoomed far out: only the blocks nearest the middle
+  table.sort(cand, function(p1, p2) return p1[3] < p2[3] end)
+  for i, c in ipairs(cand) do
+    if i > L.MAX_BLOCKS then break end
+    -- (only what the map has charted: one block = one map chunk)
+    local okc, ok = pcall(force.is_chunk_charted, force, surface, { c[1], c[2] })
+    if not okc then ok = true end
+    if ok then
+      want["u" .. c[1] .. "," .. c[2] .. ":" .. m.h] = { u = true, c[1], c[2] }
+    end
+  end
+  -- away: gone
+  for k, l in pairs(m.drawn) do
+    if not want[k] then
+      for _, o in ipairs(GR.lr_list(l)) do if o.valid then o.destroy() end end
+      m.drawn[k] = nil
+    end
+  end
+  -- in: queued, nearest the middle last (taken first)
+  m.queue = {}
+  for k, v in pairs(want) do
+    if not m.drawn[k] then chunks[#chunks + 1] = { k, v } end
+  end
+  local mx2, my2 = (x0 + x1) / 2, (y0 + y1) / 2
+  local C2 = L.C
+  local function dist(c) return ((c[2][1] + 0.5) * C2 - mx2) ^ 2 + ((c[2][2] + 0.5) * C2 - my2) ^ 2 end
+  table.sort(chunks, function(p1, p2) return dist(p1) > dist(p2) end)
+  for _, c in ipairs(chunks) do m.queue[#m.queue + 1] = c end
+end
+-- The covered area inside one chunk, merged: the covered stretches worked out exactly on lines
+-- h tiles apart (closer near the circles' tops and bottoms, so they stay round); each pair of
+-- lines joined stretch to stretch (one-to-one) into four-sided pieces, and pieces that carry on
+-- down chained into one strip. Where stretches split, join or start between two lines, the
+-- piece takes their outer edges / middle there. Returned as triangle strips (and the work it
+-- took), cut to the chunk so neighbouring chunks meet edge to edge.
+function GR.lr_union(m, bx, by, h)
+  local B, C = GR.LR.B, GR.LR.C
+  local X0, X1, Y0, Y1 = bx * C, (bx + 1) * C, by * C, (by + 1) * C
+  local sqrt, max, min, floor, cos, abs = math.sqrt, math.max, math.min, math.floor, math.cos, math.abs
+  local nb = C / h
+  local circles = {}
+  local R = m.maxr or 40
+  for kx = floor((X0 - R) / B), floor((X1 + R) / B) do
+    for ky = floor((Y0 - R) / B), floor((Y1 + R) / B) do
+      for _, i in ipairs(m.bk[kx .. "," .. ky] or {}) do
+        local c = m.rods[i]
+        if not (m.inside and m.inside[i]) and c.x + c.r > X0 and c.x - c.r < X1 and c.y + c.r > Y0 and c.y - c.r < Y1 then
+          circles[#circles + 1] = c
+        end
+      end
+    end
+  end
+  if #circles == 0 then return {}, 1 end
+  -- nearest the chunk's middle first: in a covered chunk the first circle usually spans the
+  -- whole line and the rest needn't be looked at
+  local XM, YM = (X0 + X1) / 2, (Y0 + Y1) / 2
+  local dk = {}
+  for _, c in ipairs(circles) do dk[c] = abs(c.x - XM) + abs(c.y - YM) - c.r end
+  table.sort(circles, function(p, q) return dk[p] < dk[q] end)
+  -- each line band's circles
+  local bands = {}
+  for _, c in ipairs(circles) do
+    for k = max(0, floor((c.y - c.r - Y0) / h)), min(nb - 1, floor((c.y + c.r - Y0) / h)) do
+      local l = bands[k]
+      if not l then l = {}; bands[k] = l end
+      l[#l + 1] = c
+    end
+  end
+  -- the lines
+  local ys = {}
+  for k = 0, nb do ys[#ys + 1] = Y0 + k * h end
+  local function bare(c, x, y)
+    for _, o in ipairs(circles) do
+      if o ~= c and (x - o.x) ^ 2 + (y - o.y) ^ 2 < o.r * o.r then return false end
+    end
+    return true
+  end
+  for _, c in ipairs(circles) do
+    for _, sg in ipairs({ -1, 1 }) do
+      local ty = c.y + sg * c.r
+      if ty > Y0 and ty < Y1 and bare(c, c.x, ty) then
+        for _, deg in ipairs(GR.LR.CAP) do
+          local y = c.y + sg * c.r * cos(math.rad(deg))
+          if y > Y0 and y < Y1 then ys[#ys + 1] = y end
+        end
+      end
+    end
+  end
+  table.sort(ys)
+  local yl = {}
+  for _, y in ipairs(ys) do
+    if #yl == 0 or y - yl[#yl] > 0.01 then yl[#yl + 1] = y end
+  end
+  -- one circle's stretch on the line y (if it reaches the chunk), into out
+  local function spans(c, y, out)
+    local d = y - c.y
+    local q = c.r * c.r - d * d
+    if q <= 0 then return end
+    q = sqrt(q)
+    if c.x + q > X0 and c.x - q < X1 then out[#out + 1] = { c.x - q, c.x + q } end
+  end
+  -- the merged stretches on the line y (inside the block)
+  local cost = #circles
+  local function line(y)
+    local iv = {}
+    local k = floor((y - Y0) / h)
+    for _, c in ipairs(bands[k] or {}) do
+      cost = cost + 1
+      local n0 = #iv
+      spans(c, y, iv)
+      local t = iv[n0 + 1]
+      if t and t[1] <= X0 and t[2] >= X1 then return { { l = X0, r = X1 } } end
+    end
+    if k > 0 and y - (Y0 + k * h) < 1e-9 then
+      for _, c in ipairs(bands[k - 1] or {}) do spans(c, y, iv) end
+    end
+    if k >= nb then for _, c in ipairs(bands[nb - 1] or {}) do spans(c, y, iv) end end
+    table.sort(iv, function(p, q) return p[1] < q[1] end)
+    local out = {}
+    for _, t in ipairs(iv) do
+      local last = out[#out]
+      if last and t[1] <= last.r + 1e-6 then
+        if t[2] > last.r then last.r = t[2] end
+      else
+        out[#out + 1] = { l = t[1], r = t[2] }
+      end
+    end
+    local res = {}
+    for _, it in ipairs(out) do
+      if it.r > X0 and it.l < X1 then
+        it.l, it.r = max(X0, it.l), min(X1, it.r)
+        res[#res + 1] = it
+      end
+    end
+    return res
+  end
+  local function over(list, mm)
+    local hit = {}
+    for _, it in ipairs(list) do if it.r >= mm.l and it.l <= mm.r then hit[#hit + 1] = it end end
+    return hit
+  end
+  local function seg(hit, mm)
+    if #hit == 1 then return hit[1].l, hit[1].r, hit[1] end
+    if #hit == 0 then local c = (mm.l + mm.r) / 2 return c, c, nil end
+    return hit[1].l, hit[#hit].r, nil
+  end
+  local strips = {}
+  local ends = {}         -- chains that ended on a stretch of the line above
+  local upper = line(yl[1])
+  for li = 1, #yl - 1 do
+    local ya, yb = yl[li], yl[li + 1]
+    local lower = line(yb)
+    local mids = line((ya + yb) / 2)
+    local pieces, tuse, buse = {}, {}, {}
+    for _, mm in ipairs(mids) do
+      local tl, tr, ta = seg(over(upper, mm), mm)
+      local bl, br, ba = seg(over(lower, mm), mm)
+      pieces[#pieces + 1] = { tl, tr, ta, bl, br, ba }
+      if ta then tuse[ta] = (tuse[ta] or 0) + 1 end
+      if ba then buse[ba] = (buse[ba] or 0) + 1 end
+    end
+    local nends = {}
+    for _, pc in ipairs(pieces) do
+      local tl, tr, ta, bl, br, ba = pc[1], pc[2], pc[3], pc[4], pc[5], pc[6]
+      local ch = ta and tuse[ta] == 1 and ends[ta]
+      if not ch then
+        ch = { { tl, ya }, { tr, ya } }
+        strips[#strips + 1] = ch
+      end
+      ch[#ch + 1] = { bl, yb }
+      ch[#ch + 1] = { br, yb }
+      if ba and buse[ba] == 1 then nends[ba] = ch end
+    end
+    ends = nends
+    upper = lower
+  end
+  return strips, cost
+end
+-- areas a few blocks a tick, by how much work they took (a covered block is quick)
+function GR.lr_step(player, st)
+  local m = st.lr_map
+  local q = m and m.queue
+  if not (q and #q > 0) then return end
+  local L = GR.LR
+  local surface = game.surfaces[m.surface]
+  if not surface then m.queue = {} return end
+  local drawn, work = 0, 0
+  while work < L.TESTS and drawn < L.PER_TICK do
+    local e = table.remove(q)
+    if not e then break end
+    local k, pr = e[1], e[2]
+    if not m.drawn[k] then
+      local l = {}
+      local strips, cost = GR.lr_union(m, pr[1], pr[2], m.h or 1)
+      work = work + (150 + cost) * L.TESTS / L.COST_PER_TICK
+      for _, v in ipairs(strips) do
+        l[#l + 1] = rendering.draw_polygon { color = m.color, vertices = v, surface = surface, players = { player },
+          draw_on_ground = true, render_mode = m.rm, visible = not m.hidden }
+      end
+      m.drawn[k] = l
+      drawn = drawn + #l
+    end
+    work = work + 1
+  end
+end
+-- Holding a lightning rod or collector (or its ghost): the game shows its own preview, so the
+-- overlay steps aside until it's put away (and catches up with any just placed).
+function GR.lr_holding(player)
+  local yes = false
+  pcall(function()
+    local cs = player.cursor_stack
+    local pr = cs and cs.valid_for_read and cs.prototype.place_result
+    if pr and pr.type == "lightning-attractor" then yes = true return end
+    local g = player.cursor_ghost
+    local gp = g and g.name and prototypes.item[g.name.name or g.name] or nil
+    if gp and gp.place_result and gp.place_result.type == "lightning-attractor" then yes = true end
+  end)
+  return yes
+end
+function GR.lr_tick(tick)
+  local pp = storage.lr_players
+  if not (pp and next(pp)) then return end
+  for index in pairs(pp) do
+    local player = game.get_player(index)
+    local st = player and get_state(index)
+    local m = st and st.lr_map
+    if not (m and player.connected) then
+      if st then GR.lr_clear(st); st.lr_map = nil end
+      pp[index] = nil
+    elseif player.controller_type ~= defines.controllers.remote and not m.keep then
+      GR.lr_finish(player, st)
+    elseif m.surface ~= player.surface.name or m.v ~= 6 then
+      GR.lr_draw(player, st)
+    else
+      -- a rod or collector in hand: hidden; put away: back, redrawn first if rods were placed
+      local hold = GR.lr_holding(player)
+      if hold ~= (m.hidden or false) then
+        m.hidden = hold or nil
+        if not hold then
+          local _, sig = GR.lr_rods(player.surface, player.force)
+          if sig ~= m.sig then GR.lr_draw(player, st) end
+        end
+        for _, l in pairs(m.drawn or {}) do for _, o in ipairs(GR.lr_list(l)) do if o.valid then o.visible = not hold end end end
+      end
+      if not m.hidden then
+        if (tick + index) % 6 == 0 then GR.lr_view(player, st) end
+        GR.lr_step(player, st)
+      end
+      -- map <-> world view: move the drawings over (no redraw)
+      local rm = GR.lr_mode(player)
+      if rm ~= m.rm then
+        m.rm = rm
+        for _, l in pairs(m.drawn or {}) do for _, o in ipairs(GR.lr_list(l)) do if o.valid then pcall(function() o.render_mode = rm end) end end end
+      end
+      -- rods built or removed: redraw
+      if not m.hidden and (tick + index) % GR.LR.CHECK == 0 then
+        local _, sig = GR.lr_rods(player.surface, player.force)
+        if sig ~= m.sig then GR.lr_draw(player, st) end
+      end
+    end
+  end
+end
+
+-- Heat map: a soft glow under every heat part (heat pipes, heating towers, reactors, heat
+-- exchangers, modded ones), coloured by its temperature and as big as the tiles its heat
+-- reaches. Only around the view, only charted chunks, a few blocks a tick; colours kept up
+-- to date a slice a tick. The scale's top is the hottest any heat part can get (mods
+-- included), square-root spaced so the cold end stays readable.
+GR.HM = { LEGEND_W = 96, C = 32, A = 0.2, SOFT = 1, MAX_BLOCKS = 600, BLOCKS_PER_TICK = 6, RECOLOR = 300, STALE = 600,
+  STOPS = { { 0, { 0.16, 0.27, 0.78 } }, { 0.2, { 0.16, 0.75, 0.9 } }, { 0.4, { 0.24, 0.78, 0.35 } },
+    { 0.6, { 0.94, 0.86, 0.2 } }, { 0.8, { 0.98, 0.47, 0.12 } }, { 0.93, { 0.86, 0.12, 0.12 } }, { 1, { 1, 0.94, 0.9 } } } }
+-- the heat parts: names, each one's heating reach, the hottest any can get, the "runs at" points
+function GR.hm_info()
+  if GR.HM.info then return GR.HM.info end
+  local info = { names = {}, reach = {}, top = 2000, ticks = {}, types = {} }
+  local top = 0
+  local seen = {}
+  for name, p in pairs(prototypes.entity) do
+    local hb, hs
+    pcall(function() hb = p.heat_buffer_prototype end)
+    pcall(function() hs = p.heat_energy_source_prototype end)
+    local src = hb or hs
+    if src then
+      info.names[#info.names + 1] = name
+      info.types[p.type] = true
+      local r = 1
+      pcall(function() local v = src.heating_radius; if type(v) == "number" then r = v end end)
+      info.reach[name] = r
+      pcall(function() local v = src.max_temperature; if type(v) == "number" and v > top then top = v end end)
+      pcall(function()
+        local v = src.min_working_temperature
+        if type(v) == "number" and v > 30 and not p.hidden then
+          local key = math.floor(v + 0.5)
+          if not seen[key] then
+            seen[key] = true
+            info.ticks[#info.ticks + 1] = { t = v, name = name }
+          end
+        end
+      end)
+    end
+  end
+  info.top = math.max(2000, top)   -- (2000 °C standard; higher when a mod's heat parts go higher)
+  table.sort(info.ticks, function(a, b) return a.t > b.t end)
+  GR.HM.info = info
+  return info
+end
+-- temperature -> colour (premultiplied, the glow's own alpha)
+function GR.hm_color(t)
+  local info = GR.hm_info()
+  local k = math.sqrt(math.max(0, (t or 15) - 15)) / math.sqrt(math.max(1, info.top - 15))
+  if k > 1 then k = 1 end
+  local S = GR.HM.STOPS
+  local c = S[#S][2]
+  for i = 1, #S - 1 do
+    local a, b = S[i], S[i + 1]
+    if k <= b[1] then
+      local f = (k - a[1]) / (b[1] - a[1])
+      c = { a[2][1] + (b[2][1] - a[2][1]) * f, a[2][2] + (b[2][2] - a[2][2]) * f, a[2][3] + (b[2][3] - a[2][3]) * f }
+      break
+    end
+  end
+  local A = GR.HM.A
+  return { c[1] * A, c[2] * A, c[3] * A, A }
+end
+-- planets with any heat part (looked up once a minute)
+function GR.hm_planet(surface)
+  if not (surface and surface.valid) then return false end
+  storage.pp_hm_has = storage.pp_hm_has or {}
+  local c = storage.pp_hm_has[surface.name]
+  if c and game.tick - c.t < 3600 then return c.yes end
+  local n = 0
+  local names = GR.hm_info().names
+  if #names > 0 then pcall(function() n = surface.count_entities_filtered { name = names, limit = 1 } end) end
+  storage.pp_hm_has[surface.name] = { t = game.tick, yes = n > 0 }
+  return n > 0
+end
+function GR.hm_away(player, st)
+  if not (st and st.hm_map and st.hm_map.keep and player and player.valid) then return false end
+  return player.controller_type ~= defines.controllers.remote
+end
+function GR.hm_open(player, st)
+  st.hm_map = { surface = player.surface.name, drawn = {}, queue = {}, btick = {} }
+  storage.hm_players = storage.hm_players or {}
+  storage.hm_players[player.index] = true
+  GR.hm_draw(player, st)
+  GR.ov_refresh(player)
+end
+function GR.hm_clear(st)
+  local m = st.hm_map
+  if not m then return end
+  for _, l in pairs(m.drawn or {}) do for _, it in ipairs(l) do if it.o and it.o.valid then it.o.destroy() end end end
+  m.drawn, m.queue, m.btick, m.win, m.rkey = {}, {}, {}, nil, nil
+end
+function GR.hm_finish(player, st)
+  if not (st and st.hm_map) then return end
+  GR.hm_clear(st)
+  st.hm_map = nil
+  if storage.hm_players and player then storage.hm_players[player.index] = nil end
+  if player and player.valid then GR.ov_refresh(player) end
+end
+-- start over on this planet
+function GR.hm_draw(player, st)
+  local m = st.hm_map
+  if not m then return end
+  GR.hm_clear(st)
+  m.surface = player.surface.name
+  m.rm = GR.lr_mode(player)
+  GR.hm_view(player, st)
+end
+-- the drawer: Keep, and the scale (the hottest, each "runs at" point, the warm-enough point)
+function GR.hm_opts(parent, st, dir)
+  local ok2, col = pcall(parent.add, { type = "frame", style = "slot_button_deep_frame", direction = dir })
+  if not ok2 then col = parent.add { type = "frame", style = "inside_deep_frame", direction = dir } end
+  col.style.padding = 0
+  local on = st.hm_map and st.hm_map.keep
+  local okb, b = pcall(col.add, { type = "sprite-button", style = on and "yellow_slot_button" or "slot_button",
+    sprite = pick_sprite("utility/pin", "utility/track_button", "utility/questionmark"), tags = { pp = "hm_keep" },
+    tooltip = { "", { "production-plus.ov-pr_keep" }, "\n", { "production-plus.ov-hm_keep-tooltip" } } })
+  if okb then b.style.size = GR.OV.BTN end
+  local info = GR.hm_info()
+  local lg = parent.add { type = "frame", style = "inside_shallow_frame", direction = "vertical" }
+  lg.style.padding = 4
+  lg.style.width = GR.HM.LEGEND_W
+  local function row(t, cap)
+    local c = GR.hm_color(t)
+    local A = GR.HM.A
+    local rgb = string.format("%d,%d,%d", math.floor(c[1] / A * 255), math.floor(c[2] / A * 255), math.floor(c[3] / A * 255))
+    local l = lg.add { type = "label", caption = { "", "[color=" .. rgb .. "]●[/color] ", string.format("%d°C", math.floor(t + 0.5)) },
+      tooltip = cap }
+    l.style.font = "default-small"
+  end
+  row(info.top, { "production-plus.ov-heat-top" })
+  for i, tk in ipairs(info.ticks) do
+    if i > 4 then break end
+    local p = prototypes.entity[tk.name]
+    row(tk.t, { "production-plus.ov-heat-runs", p and p.localised_name or tk.name })
+  end
+  row(30, { "production-plus.ov-heat-warm" })
+  row(15, { "production-plus.ov-heat-cold" })
+end
+-- which blocks to have drawn: the view plus one block all round, charted only
+function GR.hm_view(player, st)
+  local m = st.hm_map
+  if not m then return end
+  local H = GR.HM
+  local C = H.C
+  local x0, y0, x1, y1 = GR.pr_view(player)
+  local w = m.win
+  local fresh = not (w and x0 >= w.ix0 and y0 >= w.iy0 and x1 <= w.ix1 and y1 <= w.iy1)
+  if not fresh and game.tick - (m.vt or 0) < H.STALE then return end
+  m.vt = game.tick
+  if fresh then
+    w = { x0 = x0 - C, y0 = y0 - C, x1 = x1 + C, y1 = y1 + C,
+      ix0 = x0 - C / 2, iy0 = y0 - C / 2, ix1 = x1 + C / 2, iy1 = y1 + C / 2 }
+    m.win = w
+  end
+  local surface = game.surfaces[m.surface]
+  if not surface then return end
+  local force = player.force
+  local cxm, cym = (x0 + x1) / 2, (y0 + y1) / 2
+  local cand = {}
+  for bx = math.floor(w.x0 / C), math.floor(w.x1 / C) do
+    for by = math.floor(w.y0 / C), math.floor(w.y1 / C) do
+      cand[#cand + 1] = { bx, by, ((bx + 0.5) * C - cxm) ^ 2 + ((by + 0.5) * C - cym) ^ 2 }
+    end
+  end
+  table.sort(cand, function(p1, p2) return p1[3] < p2[3] end)
+  local want = {}
+  for i, c in ipairs(cand) do
+    if i > H.MAX_BLOCKS then break end
+    local okc, ok = pcall(force.is_chunk_charted, force, surface, { c[1], c[2] })
+    if not okc then ok = true end
+    if ok then want["h" .. c[1] .. "," .. c[2]] = c end
+  end
+  for k, l in pairs(m.drawn) do
+    if not want[k] then
+      for _, it in ipairs(l) do if it.o and it.o.valid then it.o.destroy() end end
+      m.drawn[k] = nil
+      m.btick[k] = nil
+    end
+  end
+  -- new blocks, and old ones looked at again now and then (built / removed heat parts);
+  -- nearest the middle last (taken first)
+  local q = {}
+  for k, c in pairs(want) do
+    if not m.drawn[k] or game.tick - (m.btick[k] or 0) > H.STALE then q[#q + 1] = { k, c } end
+  end
+  table.sort(q, function(p1, p2) return p1[2][3] > p2[2][3] end)
+  m.queue = q
+end
+-- one block's glows
+function GR.hm_block(player, st, k, c)
+  local m = st.hm_map
+  local H = GR.HM
+  local C = H.C
+  local surface = game.surfaces[m.surface]
+  if not surface then return end
+  local info = GR.hm_info()
+  local X0, Y0 = c[1] * C, c[2] * C
+  local old = m.drawn[k]
+  if old then for _, it in ipairs(old) do if it.o and it.o.valid then it.o.destroy() end end end
+  local l = {}
+  local ents = {}
+  pcall(function() ents = surface.find_entities_filtered { area = { { X0, Y0 }, { X0 + C, Y0 + C } }, name = info.names } end)
+  for _, e in ipairs(ents) do
+    local p = e.position
+    -- (a building over two blocks belongs to the one its middle is in)
+    if p.x >= X0 and p.x < X0 + C and p.y >= Y0 and p.y < Y0 + C then
+      local bb = e.bounding_box
+      local bw = math.max(1, math.floor(bb.right_bottom.x - bb.left_top.x + 0.5))
+      local bh = math.max(1, math.floor(bb.right_bottom.y - bb.left_top.y + 0.5))
+      local r = (info.reach[e.name] or 1) + H.SOFT
+      local t = 15
+      pcall(function() t = e.temperature or 15 end)
+      local o = rendering.draw_sprite { sprite = "pp-heat-glow", target = p, x_scale = (bw + 2 * r) / 4, y_scale = (bh + 2 * r) / 4,
+        tint = GR.hm_color(t), surface = surface, players = { player }, render_layer = "radius-visualization",
+        render_mode = m.rm, visible = true }
+      l[#l + 1] = { o = o, e = e, t = math.floor(t), p = p, xs = (bw + 2 * r) / 4, ys = (bh + 2 * r) / 4 }
+    end
+  end
+  m.drawn[k] = l
+  m.btick[k] = game.tick
+end
+function GR.hm_temp(e) return e.temperature end
+-- colours brought up to date, a slice a tick
+function GR.hm_recolor(st)
+  local m = st.hm_map
+  local n = 0
+  if m.rkey and not m.drawn[m.rkey] then m.rkey = nil end
+  local k, l = next(m.drawn, m.rkey)
+  while k and n < GR.HM.RECOLOR do
+    for i = #l, 1, -1 do
+      local it = l[i]
+      n = n + 1
+      if not (it.e and it.e.valid) then
+        if it.o and it.o.valid then it.o.destroy() end
+        table.remove(l, i)
+      else
+        local ok, v = pcall(GR.hm_temp, it.e)
+        local t = ok and v and math.floor(v) or it.t
+        if t ~= it.t and it.o.valid then
+          it.t = t
+          local col = GR.hm_color(t)
+          -- (recoloured in place; drawn again if the game won't)
+          if not pcall(function() it.o.color = col end) and it.p then
+            local o = it.o
+            pcall(function()
+              it.o = rendering.draw_sprite { sprite = "pp-heat-glow", target = it.p, x_scale = it.xs, y_scale = it.ys, tint = col,
+                surface = o.surface, players = o.players, render_layer = "radius-visualization", render_mode = m.rm, visible = true }
+              o.destroy()
+            end)
+          end
+        end
+      end
+    end
+    m.rkey = k
+    k, l = next(m.drawn, k)
+  end
+  if not k then m.rkey = nil end
+end
+-- a heat part built or removed: its block drawn again next tick (for everyone looking)
+function GR.hm_changed(ent)
+  if not (ent and ent.valid and storage.hm_players and next(storage.hm_players)) then return end
+  local info = GR.hm_info()
+  if not info.reach[ent.name] then return end
+  local C = GR.HM.C
+  local p = ent.position
+  local bx, by = math.floor(p.x / C), math.floor(p.y / C)
+  local sname = ent.surface.name
+  for index in pairs(storage.hm_players) do
+    local st = get_state(index)
+    local m = st and st.hm_map
+    if m and m.surface == sname then
+      m.dirty = m.dirty or {}
+      m.dirty["h" .. bx .. "," .. by] = { bx, by }
+    end
+  end
+end
+function GR.hm_tick(tick)
+  local pp = storage.hm_players
+  if not (pp and next(pp)) then return end
+  for index in pairs(pp) do
+    local player = game.get_player(index)
+    local st = player and get_state(index)
+    local m = st and st.hm_map
+    if not (m and player.connected) then
+      if st then GR.hm_clear(st); st.hm_map = nil end
+      pp[index] = nil
+    elseif player.controller_type ~= defines.controllers.remote and not m.keep then
+      GR.hm_finish(player, st)
+    elseif m.surface ~= player.surface.name then
+      GR.hm_draw(player, st)
+    else
+      if (tick + index) % 15 == 0 then GR.hm_view(player, st) end
+      -- built / removed: those blocks first (only ones being shown)
+      if m.dirty and next(m.dirty) then
+        for k, c in pairs(m.dirty) do
+          if m.drawn[k] then GR.hm_block(player, st, k, c) end
+        end
+        m.dirty = {}
+      end
+      local q = m.queue
+      for _ = 1, GR.HM.BLOCKS_PER_TICK do
+        local e = q and table.remove(q)
+        if not e then break end
+        GR.hm_block(player, st, e[1], e[2])
+      end
+      GR.hm_recolor(st)
+      local rm = GR.lr_mode(player)
+      if rm ~= m.rm then
+        m.rm = rm
+        for _, l in pairs(m.drawn) do for _, it in ipairs(l) do if it.o.valid then pcall(function() it.o.render_mode = rm end) end end end
+      end
     end
   end
 end
@@ -10846,6 +12686,16 @@ end
 -- Open overlay k for the planet in view; scans first when there's nothing to show yet.
 function GR.ov_open(player, st, k)
   local surface = player.surface
+  if st.pr_map then GR.pr_finish(player, st) end
+  if st.lr_map then GR.lr_finish(player, st) end
+  if st.hm_map then GR.hm_finish(player, st) end
+  if k == "radius" or k == "rods" or k == "heat" then
+    if st.tr_map then LG.tr_finish(player, st) end
+    if st.vul_map or st.vul_panel then EV.vul_end(player, st) end
+    if st.gr_map then GR.finish(player, st) end
+    if k == "radius" then GR.pr_open(player, st) elseif k == "heat" then GR.hm_open(player, st) else GR.lr_open(player, st) end
+    return
+  end
   if k == "traffic" then
     LG.tr_open(player, st, surface)
     return
@@ -10952,6 +12802,9 @@ function GR.ov_click(player, st, k)
   if GR.ov_active(st) == k then
     if k == "territory" then EV.vul_end(player, st)
     elseif k == "traffic" then LG.tr_finish(player, st)
+    elseif k == "radius" then GR.pr_finish(player, st)
+    elseif k == "rods" then GR.lr_finish(player, st)
+    elseif k == "heat" then GR.hm_finish(player, st)
     else GR.finish(player, st) end
     GR.ov_refresh(player)
     return
@@ -11136,7 +12989,26 @@ function LG.charge(nd, net)
 end
 
 -- Every 12 ticks: bots and charging per network, into history rings for each time scale.
+-- once: trim every logistics history ring to what it keeps (see LG.record)
+function LG.trim_rings()
+  storage.lg_rings_trimmed = true
+  local d = LG.data()
+  local dropped = 0
+  for _, rec in pairs(d.rec or {}) do
+    for sk, ring in pairs(rec) do
+      local t = TICKS_PER_SAMPLE[sk]
+      if t and type(ring) == "table" then
+        local low = math.floor(game.tick / t) - LG.KEEP
+        for m in pairs(ring) do
+          if type(m) == "number" and m < low then ring[m] = nil; dropped = dropped + 1 end
+        end
+      end
+    end
+  end
+  log("Production Plus: trimmed " .. dropped .. " old logistics history samples")
+end
 function LG.record(tick)
+  if not storage.lg_rings_trimmed then LG.trim_rings() end
   local watched = storage.lg_watch and next(storage.lg_watch)
   local every = watched and LG.REC_OPEN or LG.REC_IDLE
   if tick % every ~= 0 then return end
@@ -11170,10 +13042,12 @@ function LG.record(tick)
                 for i = 1, math.min(LG.TOP, #list) do items[list[i][1]] = list[i][2] end
                 local v = { busy, total, nd.q or 0, items }
                 ring[n] = v
-                ring[n - LG.KEEP] = nil
                 -- read less often than this scale samples: the samples in between get the same
-                -- value (the graph stays a line, no gaps)
-                for g = 1, every / t - 1 do
+                -- value (the graph stays a line, no gaps); the oldest ones go, fillers included
+                -- (before 0.4.6 the fillers were never dropped and the rings grew without end)
+                local fill = math.max(1, every / t)
+                for g = 0, fill - 1 do ring[n - LG.KEEP - g] = nil end
+                for g = 1, fill - 1 do
                   if ring[n - g] == nil then ring[n - g] = v end
                 end
                 nd.acc[sk] = {}
@@ -11351,9 +13225,9 @@ end
 function LG.tick(tick)
   GB.prof("  logistics record", LG.record, tick)
   local busy = storage.lg_watch and next(storage.lg_watch)
-  LG.bot_step(tick, busy and LG.BOTS_OPEN or LG.BOTS_IDLE)
+  GB.prof("  logistics bots", LG.bot_step, tick, busy and LG.BOTS_OPEN or LG.BOTS_IDLE)
   -- provider traces only while someone looks at the tab or the overlay
-  if busy and tick % 10 == 0 then LG.trace_step(storage.lg_limit or LG.BELT.DEFAULT) end
+  if busy and tick % 3 == 0 then GB.prof("  logistics traces", LG.trace_step, storage.lg_limit or LG.BELT.DEFAULT) end
 end
 
 -- Graph scale: 5s shows the 1m history (the mod samples every 12 ticks).
@@ -11425,7 +13299,7 @@ end
 -- that feed them (traced back over inserters, loaders and belts), so a block shows
 -- up even when bots never deliver to it.
 ---------------------------------------------------------------------------
-LG.CL = { LINK = 16, NEAR = 3, PAD = 0.5, EVERY = 300, TRACE_TTL = 18000, TRACES_PER_STEP = 4 }
+LG.CL = { LINK = 16, NEAR = 3, PAD = 0.5, EVERY = 300, TRACE_TTL = 18000, TRACES_PER_STEP = 1 }
 
 -- Belt walk length (belt pieces followed upstream per provider), a per-player setting.
 LG.BELT = { MIN = 50, MAX = 5000, STEP = 50, DEFAULT = 300 }
@@ -12642,7 +14516,10 @@ function LG.checks(player, nd, net, key)
   c.supply = (total > 0 and idle / total < 0.05) and 2 or ((total > 50 and idle / total > 0.6) and 1 or 0)
   local ports = nd.ports or 1
   c.charging = ((nd.q or 0) > math.max(20, ports * 2)) and 2 or (((nd.q or 0) > math.max(10, ports)) and 1 or 0)
-  if not nd.chk or game.tick - (nd.chk.t or 0) > 600 then
+  -- the slow part (requests, storage, clusters, routes): every 30 s, and at most one network
+  -- per refresh, so a base with many networks doesn't do them all in one tick
+  if (not nd.chk or game.tick - (nd.chk.t or 0) > 1800) and LG.chk_tick ~= game.tick then
+    LG.chk_tick = game.tick
     local rows, want = LG.requests(net)
     local short = 0
     for _, r in ipairs(rows) do if r.short then short = short + 1 end end
@@ -12655,7 +14532,8 @@ function LG.checks(player, nd, net, key)
       sto = (si.slots == 0 or full > 0.95) and 2 or ((full > 0.8 or #si.junk > 0) and 1 or 0),
       flow = (routes[1] and routes[1].rate > 600) and 1 or 0 }
   end
-  c.requests, c.storage, c.flow = nd.chk.req, nd.chk.sto, nd.chk.flow or 0
+  local ck = nd.chk or {}
+  c.requests, c.storage, c.flow = ck.req or 0, ck.sto or 0, ck.flow or 0
   return c
 end
 
@@ -12820,9 +14698,16 @@ function LG.set_graphs(st, key)
   if g5 then
     -- top items over the visible history
     local rec = LG.data().rec[key]
-    local ring = rec and rec[LG.gkey(st)]
+    local gk = LG.gkey(st)
+    local ring = rec and rec[gk]
     local tot = {}
-    if ring then for _, s in pairs(ring) do for nm, v in pairs(s[4] or {}) do tot[nm] = (tot[nm] or 0) + v end end end
+    if ring then
+      local n = math.floor(game.tick / TICKS_PER_SAMPLE[gk])
+      for m = n - SAMPLES, n do
+        local s = ring[m]
+        if s then for nm, v in pairs(s[4] or {}) do tot[nm] = (tot[nm] or 0) + v end end
+      end
+    end
     local list = {}
     for nm, v in pairs(tot) do list[#list + 1] = { nm, v } end
     table.sort(list, function(a, b) return a[2] > b[2] end)
@@ -12857,6 +14742,8 @@ function LG.hl_apply(st)
   local key = st.lg_hl and ("lgi" .. st.lg_hl) or nil
   -- auto-fit to the highlighted item's line
   if (g.afit_sig or "") ~= (key or "") then KIND.set_fit(st, g, key, key) end
+  -- the crosshair on this graph holds the highlight; this one comes back when it goes
+  if g.xh and g.xh.lit then g.xh.was = key or false return end
   if g.hover == key then return end
   g.hover = key
   for si, segs in pairs(g.segs or {}) do
@@ -12937,11 +14824,11 @@ end
 function LG.refresh(player, st, from_tick)
   local view = st.lg_view
   if not view then return end
-  if from_tick and not st.lg_ren and not LG.same_nets(player, view) then return "rebuild" end
+  if from_tick and not st.lg_ren and not GB.prof("tab lg same_nets", LG.same_nets, player, view) then return "rebuild" end
   if view.none then return end
   local d = LG.data()
-  if st.lg_sel then LG.set_graphs(st, st.lg_sel) end
-  LG.chips(st, view)
+  if st.lg_sel then GB.prof("tab lg set_graphs", LG.set_graphs, st, st.lg_sel) end
+  GB.prof("tab lg chips", LG.chips, st, view)
   for key, row in pairs(view.rows) do
     local net = row.net
     if net.valid and row.frame.valid then
@@ -12961,7 +14848,7 @@ function LG.refresh(player, st, from_tick)
         row.con.caption = LG.fmt(ct - (net.available_construction_robots or 0)) .. " / " .. LG.fmt(ct)
       end
       if row.dots then
-        local c = LG.checks(player, nd, net, key)
+        local c = GB.prof("tab lg checks", LG.checks, player, nd, net, key)
         local pal = row.on and LG.DOT_SEL or LG.DOT
         for k, dl in pairs(row.dots) do if dl.valid then dl.style.font_color = pal[c[k] or 0] end end
       end
@@ -13138,14 +15025,14 @@ function LG.sub(player, st)
   local real = view and view.body
   if not (real and real.valid) then return end
   local rec = LG.rec_el({})
-  LG.sub_fill(rec, player, st, view)
+  GB.prof("tab lg sub_fill", LG.sub_fill, rec, player, st, view)
   local key = (st.lg_sel or "") .. "|" .. (st.lg_sub or "")
   if view.sub_key ~= key or not view.sub_sigs then
     real.clear()
     view.sub_sigs = {}
     view.sub_key = key
   end
-  LG.merge(real, rec, view.sub_sigs)
+  GB.prof("tab lg merge", LG.merge, real, rec, view.sub_sigs)
 end
 
 -- Sub-tab layout: four summary tiles, a table on the left (rows can be picked),
@@ -16736,8 +18623,8 @@ function GB.sp_refresh(player, st, view)
     rot, stock = rot + it.rot / mins, stock + it.stock
     made = made + (rates[name] and rates[name].made or 0)
   end
-  local transit = GB.transit(player, surface)
-  if view.mode ~= "none" then view.hot = GB.hot_groups(last) else view.hot = {} end
+  local transit = GB.prof("tab sp transit", GB.transit, player, surface)
+  if view.mode ~= "none" then view.hot = GB.prof("tab sp hot", GB.hot_groups, last) else view.hot = {} end
 
   -- banner
   local head, detail, col = nil, "", GB.STATE.ok
@@ -16953,8 +18840,17 @@ function GB.sp_refresh(player, st, view)
 end
 
 -- Places that rot together: same item, close together.
+-- (grouping is slow with thousands of spots, so it's done once per scan pass)
+KIND.hot_memo = setmetatable({}, { __mode = "k" })
 function GB.hot_groups(last)
   if not last then return {} end
+  local m = KIND.hot_memo[last]
+  if m then return m end
+  local out = GB.hot_groups_now(last)
+  KIND.hot_memo[last] = out
+  return out
+end
+function GB.hot_groups_now(last)
   local per_item = {}
   for un, h in pairs(last.hot or {}) do
     for item, n in pairs(h.items) do
@@ -16965,6 +18861,11 @@ function GB.hot_groups(last)
   local out = {}
   local mins = math.max(last.P or GB.P0, 60) / 3600
   for item, pts in pairs(per_item) do
+    -- the page shows the worst groups: the biggest spots make them (grouping thousands is slow)
+    if #pts > 400 then
+      table.sort(pts, function(a, b) return a.n > b.n end)
+      for k = #pts, 401, -1 do pts[k] = nil end
+    end
     for _, g in ipairs(LG.near_groups(pts, 16, 3)) do
       local n, x1, y1, x2, y2, cnt = 0, math.huge, math.huge, -math.huge, -math.huge, {}
       for _, p in ipairs(g.members) do
@@ -17291,12 +19192,11 @@ function GB.gauge_pos(m)
   return 0.5 + 0.5 * math.min(1, math.log(1 + m) / math.log(3))
 end
 
-function GB.gauge_frame(m) return math.floor(GB.gauge_pos(m) * 50 + 0.5) end
-
 function GB.margin(made, used)
   if used > 0 then return (made - used) / used end
   return made > 0 and 2 or 0
 end
+
 
 function GB.pct(m) return string.format("%+d%%", math.floor(m * 100 + 0.5)) end
 
@@ -17794,13 +19694,15 @@ function GB.so_descs(st, sname)
   if g1 then
     g1.signed = false
     g1.brownout = true   -- red fill wherever more is made than soaked up (second line above the first)
+    g1.red_txt = "xh-red-spores"
+    local src = PL.top_source(game.surfaces[sname])
+    local spores = select(2, PL.cloud_sprite(game.surfaces[sname])) == "spores"
     g1.descs = {
-      PL.totdesc(sname, 2, { sprite = pick_sprite("virtual-signal/down-arrow", "utility/questionmark"), color = { r = 0.3, g = 0.75, b = 0.5 },
-        icon_scale = 0.7, icon_tint = { r = 0.4, g = 0.85, b = 0.55 } }),
-      PL.totdesc(sname, 1, { sprite = pick_sprite("virtual-signal/up-arrow", "utility/questionmark"), color = { r = 0.92, g = 0.36, b = 0.5 },
-        icon_scale = 0.7, icon_tint = { r = 0.95, g = 0.45, b = 0.55 } }),
+      PL.totdesc(sname, 2, { sprite = PL.tree_sprite(), color = { r = 0.3, g = 0.75, b = 0.5 }, label = { "production-plus.xh-absorbed" } }),
+      PL.totdesc(sname, 1, { sprite = src, color = { r = 0.92, g = 0.36, b = 0.5 },
+        label = { spores and "production-plus.xh-spores-made" or "production-plus.xh-made" } }),
     }
-    g1.sig, g1.dirty = "so1|" .. sname, true
+    g1.sig, g1.dirty = "so2|" .. sname .. "|" .. src, true
   end
   if g2 then
     g2.signed = false
@@ -18182,30 +20084,6 @@ function GB.raft_sprite()
   return pick_sprite(GB.RAFT_SPRITES[1], GB.RAFT_SPRITES[2], GB.RAFT_SPRITES[3], GB.RAFT_SPRITES[4], "utility/questionmark")
 end
 
--- Nests on the page's map: red inside the cloud, amber within 3 chunks, grey further out.
-function GB.so_map(player, st, v, surface, nests)
-  local mm = v.el.map
-  if not (mm and mm.valid) then return end
-  if v.marks_t == nests.t then return end
-  v.marks_t = nests.t
-  GB.clear_marks(st)
-  local spawn = { x = 0, y = 0 }
-  pcall(function() spawn = player.force.get_spawn_position(surface) end)
-  local box = { spawn.x - 64, spawn.y - 64, spawn.x + 64, spawn.y + 64 }
-  for i, b in ipairs(nests.list) do
-    local c = b.r == 0 and { 0.95, 0.3, 0.28 } or ((b.r and b.r <= 3) and { 0.95, 0.75, 0.25 } or { 0.6, 0.6, 0.6 })
-    GB.mark(st, rendering.draw_circle, { color = c, radius = math.max(8, (b.x2 - b.x1) / 2 + 6), width = 6, filled = false,
-      target = { b.x, b.y }, surface = surface, players = { player }, render_mode = "chart" })
-    if i <= 5 then
-      box = { math.min(box[1], b.x1 - 32), math.min(box[2], b.y1 - 32), math.max(box[3], b.x2 + 32), math.max(box[4], b.y2 + 32) }
-    end
-  end
-  local sig = table.concat(box, ",")
-  if v.map_box ~= sig then
-    v.map_box = sig
-    GB.fit(mm, box, player, v.map_w, v.map_h)
-  end
-end
 
 ---------------------------------------------------------------------------
 -- Pollution tab name on spore planets, and the Enemy tab there
@@ -18655,7 +20533,7 @@ end
 
 function GB.en_fill(player, st, v, surface)
   local e = EV.read(surface) or 0
-  local nests = GB.so_nests(player, st, surface)
+  local nests = GB.prof("tab en nests", GB.so_nests, player, st, surface)
   local peaceful, expansion = false, true
   pcall(function() peaceful = surface.peaceful_mode end)
   pcall(function() expansion = game.map_settings.enemy_expansion.enabled end)
@@ -18668,7 +20546,7 @@ function GB.en_fill(player, st, v, surface)
       hour = hour + 1
     end
   end
-  local sp_abs = PL.relevant(surface) and GB.en_absorbed(surface) or 0
+  local sp_abs = PL.relevant(surface) and GB.prof("tab en absorbed", GB.en_absorbed, surface) or 0
   local _, pollutant = PL.cloud_sprite(surface)
   local cost = PL.cost(surface, pollutant)
   local units = (cost and sp_abs > 0.05) and sp_abs / cost or 0
@@ -18789,7 +20667,7 @@ function GB.en_fill(player, st, v, surface)
   GB.en_map(player, st, v, surface, nests, seli)
 
   -- defences and losses (the slot under evolution)
-  local df = GB.en_defense(player, st, surface, nests)
+  local df = GB.prof("tab en defense", GB.en_defense, player, st, surface, nests)
   local kl = GB.en_kills(player, surface)
   GB.put(v, "exp", v.el.exp, function(r)
     GB.caption(r, { "production-plus.en-def" }, { "production-plus.en-def-hint" })
@@ -19329,6 +21207,7 @@ build_window = function(player)
   d2.style.horizontally_stretchable = true
   d2.style.height = 24
   d2.drag_target = frame
+  KIND.keys_box(bar, st)
   toggle_button(bar, { "production-plus.table" }, { pp = "view", view = "table" },
     st.view == "table", { "production-plus.table-tooltip" })
   bar.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close", tags = { pp = "close" } }
@@ -19409,6 +21288,9 @@ build_window = function(player)
   gear.style.height = 28
   gear.style.padding = 2
   st.gear = gear
+  -- the overlay buttons, under the planet list / Vanilla view / cog (0.4.6)
+  st.om_box = nil
+  if not GR.ov_hidden(player) then GR.om_box_build(frame, player, st) end
 
   -- Items / Fluids as real tabs
   local tp = frame.add { type = "tabbed-pane", name = "pp_tabs", tags = { pp = "kind" } }
@@ -19479,6 +21361,7 @@ build_window = function(player)
     local sw = player.gui.screen.pp_settings
     if sw and sw.valid then pcall(function() sw.bring_to_front() end) end
   end
+  GR.ov_refresh(player)   -- the overlay tools move under the window's box (and the column goes behind it)
 end
 
 local function close_window(player)
@@ -19489,6 +21372,8 @@ local function close_window(player)
   if sw and sw.valid then sw.destroy() end
   local st = get_state(player.index)
   st.settings_open = nil
+  KIND.ovw_close(player, st)
+  KIND.FC.close(player, st)
   clear_graphs(st)
   st.views = {}
   st.power_view = nil
@@ -19499,6 +21384,8 @@ local function close_window(player)
   if storage.lg_watch then storage.lg_watch[player.index] = nil end
   storage.open[player.index] = nil
   GB.ZL.give(player, st)   -- the game zoom back
+  st.om_box = nil
+  GR.ov_refresh(player)   -- the overlay tools go back into the column's drawer
 end
 
 ---------------------------------------------------------------------------
@@ -19711,6 +21598,9 @@ function GR.tweaks_build(player, st)
     heading("graphs")
     local cur = graph_scale(player, st)
     row(right, "graph-scale", cur .. "%", { pp = "gscale_step", dir = -1 }, { pp = "gscale_step", dir = 1 }, cur > GS.MIN, cur < GS.MAX)
+    local rf = right.children[#right.children]
+    local fb = rf.add { type = "button", caption = { "production-plus.graph-fit" }, tooltip = { "production-plus.graph-fit-tooltip" }, tags = { pp = "gscale_fit" } }
+    fb.style.minimal_width, fb.style.padding = 0, 0
   else
     local note
     if not shown then note = "production-plus.tw-note-hidden"
@@ -19748,7 +21638,7 @@ function GR.tweaks_build(player, st)
     local r = low.add { type = "flow", direction = "horizontal" }
     r.style.vertical_align = "center"
     r.style.horizontal_spacing = 4
-    local l = r.add { type = "label", caption = { cap }, tooltip = { tip } }
+    local l = r.add { type = "label", caption = { "production-plus." .. cap }, tooltip = { "production-plus." .. tip } }
     l.style.width = 120
     if ask then
       local q = r.add { type = "label", caption = { "production-plus.tun-save-ask", st.tun_save_ask } }
@@ -19926,6 +21816,14 @@ build_settings = function(player, st)
       tooltip = { "pp-new.button-tip" }, tags = { pp = "wn_open" }, toggled = (st.wn_open or fresh) and true or false }
     b.style.horizontally_stretchable = true
     b.style.bottom_margin = 6
+    local rb = inner.add { type = "button", caption = { "production-plus.ui-refresh" }, tooltip = { "production-plus.ui-refresh-tip" },
+      tags = { pp = "ui_refresh" } }
+    rb.style.horizontally_stretchable = true
+    rb.style.bottom_margin = 6
+    local mb = inner.add { type = "button", caption = { "production-plus.ms-title" }, tooltip = { "production-plus.ms-tip" },
+      tags = { pp = "ms_open" } }
+    mb.style.horizontally_stretchable = true
+    mb.style.bottom_margin = 6
   end
 
   -- Production window
@@ -19937,6 +21835,12 @@ build_settings = function(player, st)
     tooltip = { "production-plus.window-mode-tooltip" },
     items = { { "production-plus.wmode-plus" }, { "production-plus.wmode-vanilla" }, { "production-plus.wmode-plus-only" } } }
   dd.style.width = 240
+  name(t, "pins-uncap")
+  t.add { type = "checkbox", state = KIND.max_pins(player) == math.huge, caption = { "production-plus.pins-uncap-on" }, tags = { pp = "pins_uncap" },
+    tooltip = { "production-plus.pins-uncap-tooltip" } }
+  name(t, "graph-keys")
+  t.add { type = "checkbox", state = KIND.keys_hover(player), caption = { "production-plus.graph-keys-on" }, tags = { pp = "gkeys_hover" },
+    tooltip = { "production-plus.graph-keys-tooltip" } }
 
   -- (Graph scale: drawn in UI Tuning)
   local function gscale_row(t)
@@ -19956,6 +21860,8 @@ build_settings = function(player, st)
     tooltip = { "production-plus.graph-plus-tooltip" } }
   plus.style.width = 28
   plus.enabled = cur < GS.MAX
+  local fit = r.add { type = "button", caption = { "production-plus.graph-fit" }, tooltip = { "production-plus.graph-fit-tooltip" }, tags = { pp = "gscale_fit" } }
+  fit.style.minimal_width, fit.style.padding = 0, 0
 
   end
 
@@ -19969,16 +21875,6 @@ build_settings = function(player, st)
     local b = toggle_button(osr, { "production-plus.ov-column-" .. o.key }, { pp = "ov_show", v = o.v }, shown == o.v,
       { "production-plus.ov-show-tooltip" })
     b.style.width = 56
-  end
-  name(t, "ov-column")
-  local ocr = t.add { type = "flow", direction = "horizontal" }
-  ocr.style.horizontal_spacing = 4
-  local col_on = GR.ov_column(player)
-  for _, o in ipairs({ { v = true, key = "on" }, { v = false, key = "off" } }) do
-    local b = toggle_button(ocr, { "production-plus.ov-column-" .. o.key }, { pp = "ov_column", v = o.v }, col_on == o.v,
-      { "production-plus.ov-column-tooltip" })
-    b.style.width = 56
-    b.enabled = shown
   end
   -- Logistics traffic (how far provider chests are traced up their belts)
   t = group("traffic")
@@ -20045,7 +21941,15 @@ end
 script.on_event(defines.events.on_gui_location_changed, function(e)
   local el = e.element
   if not (el and el.valid) then return end
-  if el.name == WINDOW then place_settings(game.get_player(e.player_index))
+  if el.name == KIND.OVW then
+    local l = el.location
+    if l then get_state(e.player_index).gov_loc = { x = l.x, y = l.y } end
+  elseif el.name == KIND.FC.WIN then
+    local l = el.location
+    if l then get_state(e.player_index).fc_loc = { x = l.x, y = l.y } end
+  elseif el.name == WINDOW then
+    place_settings(game.get_player(e.player_index))
+    GR.om_place(game.get_player(e.player_index))   -- the floating overlay options follow the window
   elseif el.name == SETTINGS then
     -- the player moved the settings window: remember where (saved with the player's state)
     local l = el.location
@@ -20142,6 +22046,7 @@ function GR.close_now(index)
   local sw = player and player.gui.screen.pp_settings
   if sw and sw.valid then sw.destroy() end
   st.settings_open = nil
+  if player then KIND.ovw_close(player, st); KIND.FC.close(player, st) end
   clear_graphs(st)
   st.views = {}
   st.power_view = nil
@@ -20201,6 +22106,7 @@ script.on_event(defines.events.on_gui_click, function(e)
   end
   if not in_window then return on_click(e) end
   local player = game.get_player(e.player_index)
+  KIND.ovw_front(player)
   local st = get_state(e.player_index)
   local function where()
     local remote = player.controller_type == defines.controllers.remote
@@ -20211,6 +22117,7 @@ script.on_event(defines.events.on_gui_click, function(e)
   local m0, v0, t0 = st.gr_map, st.vul_map, st.tr_map
   on_click(e)
   if not player.valid then return end
+  KIND.ovw_front(player)
   local r1, x1, y1, s1 = where()
   local jumped = r1 and (not r0 or x0 ~= x1 or y0 ~= y1 or s0 ~= s1)
   local session = (st.gr_map and st.gr_map ~= m0) or (st.vul_map and st.vul_map ~= v0) or (st.tr_map and st.tr_map ~= t0)
@@ -20349,7 +22256,27 @@ GR.on_click0 = function(e)
   elseif action == "lg_go" then
     LG.go(player, tags.x, tags.y, tags.s)
   elseif action == "ov" then
-    GR.ov_click(player, st, tags.k)
+    GR.ov_click(player, st, tags.k == "rafts" and "bases" or tags.k)
+    GR.om_box_fill(player, st)
+  elseif action == "hm_keep" then
+    if st.hm_map then st.hm_map.keep = not st.hm_map.keep or nil end
+    GR.ov_refresh(player)
+    GR.om_box_fill(player, st)
+  elseif action == "lr_keep" then
+    if st.lr_map then st.lr_map.keep = not st.lr_map.keep or nil end
+    GR.ov_refresh(player)
+    GR.om_box_fill(player, st)
+  elseif action == "pr_keep" then
+    if st.pr_map then st.pr_map.keep = not st.pr_map.keep or nil end
+    GR.ov_refresh(player)
+    GR.om_box_fill(player, st)
+  elseif action == "om_row" then
+    st.om_row = (st.om_row or 1) + tags.d
+    GR.om_box_fill(player, st)
+  elseif action == "om_hide" then
+    st.om_hide = not st.om_hide or nil
+    GR.om_box_fill(player, st)
+    GR.om_place(player)
   elseif action == "ov_page" then
     GR.ov_page_click(player, st, tags.d)
   elseif action == "ov_collapse" then
@@ -20409,12 +22336,51 @@ GR.on_click0 = function(e)
   elseif action == "gpan" then
     KIND.pan_click(player, st, tags.zk, tags.d, e.shift)
     graph_tick(player, st, true)
+  elseif action == "ui_refresh" then
+    GB.refresh_ui(player, st)
+    return
+  elseif action == "ms_open" then
+    GB.ms_open(player, st)
+  elseif action == "ms_close" then
+    local f = player.gui.screen[GB.MS_NAME]
+    if f then f.destroy() end
+  elseif action == "gfpins" then
+    st.gfp_off = st.gfp_off or {}
+    st.gfp_off[tags.zk] = (not st.gfp_off[tags.zk]) or nil
+    local off = st.gfp_off[tags.zk]
+    for _, g in pairs(KIND.all_graphs(st)) do if (g.xkey or g.zkey) == tags.zk then g.fp_off = off end end
+    pcall(function() e.element.toggled = not off end)
+    e.element.tooltip = { "production-plus.gfp-tip", { off and "production-plus.off" or "production-plus.on" } }
+  elseif action == "gov" then
+    if st.gov == tags.zk then KIND.ovw_close(player, st) else KIND.ovw_open(player, st, tags.zk) end
+  elseif action == "gpause" then
+    local on
+    for _, g in pairs(KIND.all_graphs(st)) do
+      if (g.xkey or g.zkey) == tags.zk then
+        if g.frz_n then
+          -- back to live
+          g.frz_n, g.frz_nq, g.dirty = nil, nil, true
+          on = false
+        else
+          -- a snapshot: the graph stops where it is (a Follow-pins hold lets go)
+          g.pause_q, g.pause_nq, g.pause_off, g.fp_lock = nil, nil, nil, nil
+          g.frz_n = math.floor(game.tick / tps(st))
+          g.frz_nq = now_q(st)
+          KIND.tip_kill(g)
+          on = true
+        end
+      end
+    end
+    pcall(function() e.element.toggled = on and true or false end)
+  elseif action == "pins_uncap" then
+    write_setting(player, "pp-pins-uncap", e.element.state == true)
+  elseif action == "gkeys_hover" then
+    write_setting(player, "pp-graph-keys-hover", e.element.state == true)
+  elseif action == "gcmp" then
+    KIND.gcmp_toggle(player, st, tags.zk, e.element)
   elseif action == "gzreset" then
-    -- let go of the lines selected on this graph
-    for _, g in pairs(KIND.all_graphs(st)) do if g.xkey == tags.zk then KIND.graph_unselect(st, g); g.mark = nil; KIND.set_sel(g, KIND.gsel(st, g.panel, g.skind)) end end
-    if st.gmark then st.gmark[tags.zk] = nil end
-    refresh(player, "sort")
-    graph_tick(player, st, true)
+    -- let go of the lines selected on this graph, zoom back out and stop following
+    KIND.gz_reset(player, st, tags.zk)
   elseif action == "settings" then
     set_settings_open(player, st, not st.settings_open)
   elseif action == "pg_pick" then
@@ -20531,8 +22497,12 @@ GR.on_click0 = function(e)
     local n = math.max(LG.BELT.MIN, math.min(LG.BELT.MAX, LG.belt_limit(player) + tags.dir * step))
     write_setting(player, "pp-belt-walk", n)
     build_settings(player, st)
+  elseif action == "gscale_fit" then
+    set_graph_scale(player, st, math.max(GS.MIN, math.min(GS.MAX, math.floor(KIND.fit_zoom(player) * 100 + 0.5))))
+    apply_zoom(player, st)
+    build_settings(player, st)
   elseif action == "gscale_step" then
-    local n = graph_scale(player, st) + tags.dir * GS.STEP
+    local n = graph_scale(player, st) + tags.dir * (e.shift and GS.BIG or GS.STEP)
     set_graph_scale(player, st, math.max(GS.MIN, math.min(GS.MAX, n)))
     apply_zoom(player, st)
     build_settings(player, st)
@@ -20547,6 +22517,8 @@ GR.on_click0 = function(e)
     st.mode = tags.mode
     build_window(player)
   elseif action == "scale" then
+    st.gxz, st.gxoff = nil, nil
+    st.fp_pending = game.tick
     st.scale = tags.scale
     st.scales = type(st.scales) == "table" and st.scales or {}
     st.scales[st.kind] = tags.scale
@@ -20556,14 +22528,18 @@ GR.on_click0 = function(e)
     refresh(player, true)
     graph_tick(player, st, true)
   elseif action == "pick" and e.button == defines.mouse_button_type.right then
-    -- right-click: clear the picks, back to the automatic lines
-    for _, k in ipairs(PANELS) do st.panels[k].picks = nil end
+    -- right-click: clear this column's picks (Shift: every column's), back to the automatic lines
+    if e.shift or st.view == "table" or not st.panels[tags.panel or ""] then
+      for _, k in ipairs(PANELS) do st.panels[k].picks = nil end
+    else
+      st.panels[tags.panel].picks = nil
+    end
     st.tpick = nil
     refresh(player, "sort")
     graph_tick(player, st, true)
   elseif action == "pick" and (e.control or e.alt) then
-    local proto = KIND.proto(st.kind, (tags.key or ""):match("^(.*)|[^|]*$") or tags.key)
-    if proto then pcall(function() player.open_factoriopedia_gui(proto) end) end
+    -- Ctrl + click: the item's flow chart (Alt: kept free)
+    if e.control and KIND.flow_open then KIND.flow_open(player, st, tags.key) end
   elseif action == "chip" and e.button == defines.mouse_button_type.right then
     st.hidden = st.hidden or {}
     local h = st.hidden[st.kind] or {}
@@ -20578,7 +22554,7 @@ GR.on_click0 = function(e)
     if not s[tags.key] then KIND.gsel(st, tags.panel)[tags.key] = nil end
     refresh(player, "sort")
     graph_tick(player, st, true)
-  elseif action == "pick" and e.shift then
+  elseif action == "pick" and e.shift and st.view == "table" then
     st.pins = st.pins or {}
     local pins = st.pins[st.kind] or {}
     st.pins[st.kind] = pins
@@ -20602,25 +22578,28 @@ GR.on_click0 = function(e)
   elseif action == "tfilter" then
     st.tfilter = (st.tfilter ~= tags.s) and tags.s or nil
     refresh(player, "sort")
-  elseif action == "t_pedia" then
-    local proto = KIND.proto(st.kind, tags.name)
-    if proto then pcall(function() player.open_factoriopedia_gui(proto) end) end
   elseif action == "pick" then
-    -- click: add the item's line (or take it off again); the same in all three panels
-    local list = {}
-    for _, k in ipairs(st.panels[tags.panel].picks or {}) do list[#list + 1] = k end
-    local found
-    for i, k in ipairs(list) do if k == tags.key then found = i end end
-    if found then table.remove(list, found) else
-      list[#list + 1] = tags.key
-      while #list > KIND.MAX_PICKS do table.remove(list, 1) end
+    -- click: select the item in this column (its line on the graph, its row on top); click
+    -- again to let go. Shift + click: the same in every column.
+    local function toggle(pk, on)
+      local list = {}
+      for _, k in ipairs(st.panels[pk].picks or {}) do if k ~= tags.key then list[#list + 1] = k end end
+      if on then
+        list[#list + 1] = tags.key
+        while #list > KIND.MAX_PICKS do table.remove(list, 1) end
+      end
+      st.panels[pk].picks = #list > 0 and list or nil
     end
+    local was = false
+    for _, k in ipairs(st.panels[tags.panel].picks or {}) do if k == tags.key then was = true end end
     if st.hidden and st.hidden[st.kind] then st.hidden[st.kind][tags.key] = nil end
-    for _, k in ipairs(PANELS) do
-      local copy = {}
-      for i, x in ipairs(list) do copy[i] = x end
-      st.panels[k].picks = #copy > 0 and copy or nil
+    if e.shift then
+      for _, k in ipairs(PANELS) do toggle(k, not was) end
+    else
+      toggle(tags.panel, not was)
     end
+    if not was then KIND.follow_pick(player, st, tags.panel, tags.key, e.shift)
+    else KIND.unfollow_pick(player, st, tags.panel, tags.key, e.shift) end
     refresh(player, "sort")
     graph_tick(player, st, true)
   elseif action == "search_clear" then
@@ -20776,8 +22755,1067 @@ script.on_event(defines.events.on_gui_checked_state_changed, function(e)
   end
 end)
 
+-- Graph keys: a tiny text box in the title bar takes the keyboard while the mouse is over a
+-- graph (or, with "Graph keys on hover" off, after clicking one), so letter keys reach the
+-- graph instead of the game. Each key typed is read and cleared at once; when the mouse leaves,
+-- the box is rebuilt, which hands the keyboard back to the game.
+function KIND.keys_box(parent, st, index)
+  local el = parent.add { type = "textfield", name = "pp_gkeys", text = "", tags = { pp = "gkeys" }, index = index,
+    tooltip = { "production-plus.gkeys-tip" } }
+  el.style.width, el.style.height = 2, 2
+  el.style.minimal_width, el.style.minimal_height = 2, 2
+  el.style.padding = 0
+  pcall(function() el.style.top_padding, el.style.bottom_padding = 0, 0 end)
+  st.gkeys_el, st.gkeys_on = el, nil
+end
+function KIND.keys_hover(player)
+  local v = true
+  pcall(function() v = player.mod_settings["pp-graph-keys-hover"].value end)
+  return v ~= false
+end
+function KIND.keys_tick(player, st)
+  local el = st.gkeys_el
+  if not (el and el.valid) then st.gkeys_on = nil return end
+  local zk = st.ghover
+  local want = zk and (KIND.keys_hover(player) or st.gkeys_click == zk) and zk or nil
+  if not zk then st.gkeys_click = nil end
+  if want and st.gkeys_on ~= want then
+    if not st.gkeys_on then pcall(function() el.focus() end) end
+    st.gkeys_on = want
+  elseif not want and st.gkeys_on then
+    -- give the keyboard back: rebuild the box (a mod can't take focus away otherwise)
+    local parent, idx = el.parent, el.get_index_in_parent()
+    el.destroy()
+    KIND.keys_box(parent, st, idx)
+  end
+end
+function KIND.keys_typed(player, st, el)
+  local txt = el.text or ""
+  el.text = ""
+  local zk = st.gkeys_on or st.ghover
+  if not zk then return end
+  for ch in txt:lower():gmatch(".") do
+    if ch == "r" then KIND.gz_reset(player, st, zk)
+    elseif ch == "s" then KIND.gcmp_toggle(player, st, zk) end
+  end
+end
+-- Ctrl + wheel over a graph: spread the time axis of every graph in the window (show only the
+-- newest part of the scale, stretched; up to 16x), or back out toward the whole scale.
+-- A spread graph with pins: move through time so the pins sit in the middle.
+function KIND.fit_pins(st, g)
+  local lo, hi
+  for _, pin in pairs(g.pins or {}) do
+    for _, t in ipairs(KIND.pin_ts(pin)) do
+      if not lo or t < lo then lo = t end
+      if not hi or t > hi then hi = t end
+    end
+  end
+  if not lo then return end
+  local span = math.max(game.tick - lo, (hi - lo) * 1.6, 1800)   -- the oldest pin and now, at least 30 s
+  local W = POINTS * (g.pin_tq or 1)
+  local z = W / (span * 1.25)
+  if z < 1.4 then z = nil else z = math.min(16, z) end
+  st.gxz = st.gxz or {}
+  st.gxz[g.xkey], g.xz, g.dirty, g.pvis = z, z, true, nil
+  KIND.center_pins(st, g)
+end
+function KIND.center_pins(st, g)
+  st.gxoff = st.gxoff or {}
+  local lo, hi
+  for _, pin in pairs(g.pins or {}) do
+    for _, t in ipairs(KIND.pin_ts(pin)) do
+      if not lo or t < lo then lo = t end
+      if not hi or t > hi then hi = t end
+    end
+  end
+  local off = g.xoff
+  if lo and (g.xz or 1) > 1 then
+    local tq = g.pin_tq or 1
+    local vp = KIND.vp(g)
+    local age = (game.tick - (lo + hi) / 2) / tq   -- points back from now
+    off = math.floor(age - vp / 2 + 0.5)
+  end
+  if not ((g.xz or 1) > 1) then off = nil end
+  if off then off = math.max(0, math.min(POINTS - KIND.vp(g), off)) end
+  if off == 0 then off = nil end
+  st.gxoff[g.xkey], g.xoff, g.dirty, g.xsub, g.pan_left = off, off, true, nil, nil
+end
+-- The flow chart: Ctrl + click an item (column or Table row) opens a window with one step each
+-- way: what it's made from (left), the item with Made / Needed / Short (middle), what uses it
+-- (right). Made and Used are the game's statistics; the split between recipes is measured: the
+-- machines running those recipes are found once (a few hundred a tick), then their finished
+-- crafts are read every 5 s and compared over the last minute, so the numbers are exact once
+-- measured ("measuring..." until then). Needed is what the users would take at full speed.
+KIND.FC = { WIN = "pp_flow", EVERY = 300, KEEP = 13, PAGE = 3, DISC = 400 }
+function KIND.FC.idx()
+  local ix = KIND.FC.ix
+  if ix then return ix end
+  ix = { makes = {}, uses = {} }
+  for rn, r in pairs(prototypes.recipe) do
+    for _, pr in ipairs(r.products or {}) do
+      local k = pr.type .. "/" .. pr.name
+      ix.makes[k] = ix.makes[k] or {}
+      ix.makes[k][rn] = true
+    end
+    for _, ig in ipairs(r.ingredients or {}) do
+      local k = ig.type .. "/" .. ig.name
+      ix.uses[k] = ix.uses[k] or {}
+      ix.uses[k][rn] = true
+    end
+  end
+  KIND.FC.ix = ix
+  return ix
+end
+function KIND.FC.amount(pr)
+  local a = pr.amount or (((pr.amount_min or 0) + (pr.amount_max or 0)) / 2)
+  return a * (pr.probability or 1) + (pr.extra_count_fraction or 0)
+end
+function KIND.FC.parse(key)
+  local name, q = key:match("^(.-)|(.*)$")
+  name = name or key
+  if q == "*" or q == "" then q = nil end
+  local typ = prototypes.item[name] and "item" or (prototypes.fluid[name] and "fluid") or nil
+  if typ == "fluid" then q = nil end
+  return name, q, typ
+end
+function KIND.FC.surfaces(player, st)
+  if st.surface == UNIVERSE then
+    local out = {}
+    for _, s in pairs(game.surfaces) do if s.valid and s.name ~= GRAPH_SURFACE then out[#out + 1] = s end end
+    return out
+  end
+  return { resolve_surface(player, st) or player.surface }
+end
+-- made / used per minute over the last minute, from the game's statistics
+function KIND.FC.totals(player, st, fc)
+  local made, used = 0, 0
+  local id = (fc.typ == "item" and fc.q) and { name = fc.name, quality = fc.q } or fc.name
+  for _, s in ipairs(KIND.FC.surfaces(player, st)) do
+    pcall(function()
+      local stt = fc.typ == "fluid" and player.force.get_fluid_production_statistics(s) or player.force.get_item_production_statistics(s)
+      made = made + stt.get_flow_count { name = id, category = "input", precision_index = defines.flow_precision_index.one_minute, count = true }
+      used = used + stt.get_flow_count { name = id, category = "output", precision_index = defines.flow_precision_index.one_minute, count = true }
+    end)
+  end
+  return made, used
+end
+function KIND.FC.open(player, st, key, from_back)
+  local name, q, typ = KIND.FC.parse(key)
+  if not typ then return end
+  local old = st.fc
+  local ix = KIND.FC.idx()
+  local k = typ .. "/" .. name
+  local rel = {}
+  for rn in pairs(ix.makes[k] or {}) do rel[rn] = "make" end
+  for rn in pairs(ix.uses[k] or {}) do rel[rn] = rel[rn] and "both" or "use" end
+  local amt = {}
+  for rn in pairs(ix.uses[k] or {}) do
+    for _, ig in ipairs(prototypes.recipe[rn].ingredients) do
+      if ig.type == typ and ig.name == name then amt[rn] = (amt[rn] or 0) + ig.amount end
+    end
+  end
+  st.fc = {
+    key = key, name = name, q = q, typ = typ, rel = rel, amt = amt,
+    prev = (not from_back and old and old.key ~= key) and old.key or nil,
+    unit = old and old.unit or "m", pl = 1, pr = 1,
+    machines = {}, samples = {}, disc = nil, t0 = game.tick,
+  }
+  -- find the machines running these recipes (spread over ticks)
+  local list = {}
+  for _, s in ipairs(KIND.FC.surfaces(player, st)) do
+    for _, e in ipairs(s.find_entities_filtered { type = { "assembling-machine", "furnace", "rocket-silo" }, force = player.force }) do
+      list[#list + 1] = e
+    end
+  end
+  st.fc.disc = { list = list, i = 1 }
+  KIND.FC.build(player, st)
+end
+function KIND.FC.close(player, st)
+  local f = player.gui.screen[KIND.FC.WIN]
+  if f and f.valid then f.destroy() end
+  st.fc = nil
+end
+-- discovery, then a sample every EVERY ticks
+function KIND.FC.tick(player, st)
+  local fc = st.fc
+  if not fc then return end
+  if not player.gui.screen[KIND.FC.WIN] then st.fc = nil return end
+  local d = fc.disc
+  if d then
+    local n = 0
+    while d.i <= #d.list and n < KIND.FC.DISC do
+      local e = d.list[d.i]
+      d.i, n = d.i + 1, n + 1
+      if e.valid then
+        local r, rq
+        pcall(function() r, rq = e.get_recipe() end)
+        if not r and e.type == "furnace" then
+          pcall(function()
+            local pr = e.previous_recipe
+            local nm = pr and pr.name
+            r = type(nm) == "string" and nm or (nm and nm.name)
+          end)
+        end
+        local rn = type(r) == "table" and r.name or (type(r) == "userdata" and r.name) or r
+        local qn = rq and (type(rq) == "string" and rq or rq.name) or nil
+        if rn and fc.rel[rn] and (not fc.q or not qn or qn == fc.q) then
+          local pf = 0
+          pcall(function() pf = e.products_finished end)
+          fc.machines[#fc.machines + 1] = { e = e, r = rn, pf = pf }
+        end
+      end
+    end
+    if d.i > #d.list then
+      fc.disc = nil
+      fc.next = game.tick
+      KIND.FC.sample(fc)
+      KIND.FC.build(player, st)
+    end
+    return
+  end
+  if fc.next and game.tick >= fc.next + KIND.FC.EVERY then
+    fc.next = game.tick
+    KIND.FC.sample(fc)
+    KIND.FC.build(player, st)
+  end
+end
+-- one reading: cycles (ingredient-using crafts) per recipe since the window opened; speed and
+-- waiting machines now
+function KIND.FC.sample(fc)
+  local cyc = {}
+  local ST = defines.entity_status
+  local function short_of(e, rn)
+    -- is this machine short of our item (rather than of another ingredient)?
+    local need = fc.amt[rn]
+    if not need then return false end
+    local have = 0
+    pcall(function()
+      if fc.typ == "fluid" then
+        have = e.get_fluid_count(fc.name)
+      else
+        local inv = e.type == "furnace" and defines.inventory.furnace_source or defines.inventory.assembling_machine_input
+        local iv = e.get_inventory(inv)
+        have = iv and iv.get_item_count(fc.name) or 0
+      end
+    end)
+    return have < need
+  end
+  for i = #fc.machines, 1, -1 do
+    local m = fc.machines[i]
+    if m.e.valid then
+      local pf, prod, speed, status = m.pf, 0, 0, nil
+      pcall(function()
+        pf = m.e.products_finished
+        prod = m.e.productivity_bonus or 0
+        speed = m.e.crafting_speed or 0
+        status = m.e.status
+      end)
+      local d = math.max(0, pf - m.pf)
+      m.pf = pf
+      m.cyc = (m.cyc or 0) + d / (1 + prod)
+      m.out = (m.out or 0) + d
+      cyc[m.r] = cyc[m.r] or { c = 0, o = 0, n = 0, w = 0, wx = 0, sp = 0, want = 0 }
+      local c = cyc[m.r]
+      c.c, c.o, c.n, c.sp = c.c + m.cyc, c.o + m.out, c.n + 1, c.sp + speed
+      local waiting = status == ST.item_ingredient_shortage or status == ST.fluid_ingredient_shortage
+      local mine = waiting and fc.amt[m.r] and short_of(m.e, m.r)
+      if waiting then c.w = c.w + 1 end
+      if mine then c.wx = c.wx + 1 end
+      -- would take our item at full speed: running, or waiting for it (not: output full, no
+      -- power, off, waiting for something else)
+      if status == ST.working or status == ST.low_power or mine then c.want = c.want + speed end
+    else
+      table.remove(fc.machines, i)
+    end
+  end
+  table.insert(fc.samples, { t = game.tick, r = cyc })
+  while #fc.samples > KIND.FC.KEEP do table.remove(fc.samples, 1) end
+end
+-- per recipe: cycles and products per minute over the measured span (nil while measuring)
+function KIND.FC.rates(fc)
+  local a, b = fc.samples[1], fc.samples[#fc.samples]
+  if not (a and b) or b.t - a.t < 240 then return nil, b end
+  local mins = (b.t - a.t) / 3600
+  local out = {}
+  for rn, cb in pairs(b.r) do
+    local ca = a.r[rn] or { c = 0, o = 0 }
+    out[rn] = { cyc = (cb.c - ca.c) / mins, out = (cb.o - ca.o) / mins, n = cb.n, w = cb.w, sp = cb.sp }
+  end
+  return out, b
+end
+function KIND.FC.fmt(fc, v)
+  if fc.unit == "s" then v = v / 60 end
+  local a = math.abs(v)
+  local txt = a >= 1000 and commas(math.floor(a + 0.5)) or string.format(a >= 100 and "%.0f" or (a >= 10 and "%.1f" or "%.2f"), a)
+  return (v < 0 and "-" or "") .. txt .. (fc.unit == "s" and "/s" or "/m")
+end
+function KIND.FC.sprite(typ, name)
+  local sp = typ .. "/" .. name
+  return helpers.is_valid_sprite_path(sp) and sp or "utility/questionmark"
+end
+function KIND.FC.lname(typ, name)
+  local p = typ == "fluid" and prototypes.fluid[name] or prototypes.item[name]
+  return p and p.localised_name or name
+end
+-- the window (rebuilt on each reading)
+function KIND.FC.build(player, st)
+  local fc = st.fc
+  if not fc then return end
+  local scr = player.gui.screen
+  local f = scr[KIND.FC.WIN]
+  if not (f and f.valid) then
+    f = scr.add { type = "frame", name = KIND.FC.WIN, direction = "vertical" }
+    if st.fc_loc then f.location = st.fc_loc else f.auto_center = true end
+  end
+  f.clear()
+  local tb = f.add { type = "flow", direction = "horizontal" }
+  tb.drag_target = f
+  local tl = tb.add { type = "label", style = "frame_title",
+    caption = { "", { "production-plus.fc-title" }, ": ", KIND.FC.lname(fc.typ, fc.name), fc.q and fc.q ~= "normal" and (" (" .. fc.q .. ")") or "" } }
+  tl.ignored_by_interaction = true
+  local fill = tb.add { type = "empty-widget", style = "draggable_space_header" }
+  fill.style.horizontally_stretchable, fill.style.height, fill.style.minimal_width = true, 24, 24
+  fill.drag_target = f
+  tb.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close", tags = { pp = "fc_close" }, tooltip = { "production-plus.fc-close" } }
+  -- toolbar
+  local bar = f.add { type = "flow", direction = "horizontal" }
+  bar.style.vertical_align = "center"
+  local bk = bar.add { type = "button", caption = { "production-plus.fc-back" }, tags = { pp = "fc_back" }, tooltip = { "production-plus.fc-back-tip" } }
+  bk.enabled = fc.prev ~= nil
+  local um = bar.add { type = "button", caption = "/m", tags = { pp = "fc_unit", u = "m" }, style = "tool_button" }
+  local us = bar.add { type = "button", caption = "/s", tags = { pp = "fc_unit", u = "s" }, style = "tool_button" }
+  for _, b in ipairs({ um, us }) do
+    b.style.width, b.style.height = 36, 28
+    pcall(function() b.toggled = (b.tags.u == fc.unit) end)
+  end
+  local rates, last = KIND.FC.rates(fc)
+  local stat = bar.add { type = "label", caption = fc.disc and { "production-plus.fc-finding", math.floor((fc.disc.i - 1) / math.max(1, #fc.disc.list) * 100) }
+    or (not rates and { "production-plus.fc-measuring" }) or { "production-plus.fc-measured", #fc.machines } }
+  stat.style.font_color = { 0.65, 0.65, 0.65 }
+  stat.style.left_margin = 8
+  -- numbers
+  local made, used = KIND.FC.totals(player, st, fc)
+  local k = fc.typ .. "/" .. fc.name
+  local left, right = {}, {}
+  local rec_made, rec_used, need = 0, 0, 0
+  local by_in = {}
+  for rn, role in pairs(fc.rel) do
+    local rp = prototypes.recipe[rn]
+    local rr = rates and rates[rn]
+    local live = last and last.r[rn]
+    if rp and (rr or live) then
+      local cyc = rr and rr.cyc or 0
+      if role == "make" or role == "both" then
+        for _, pr in ipairs(rp.products) do
+          -- every finished craft (productivity's bonus ones too) puts out the product
+          if pr.type .. "/" .. pr.name == k then rec_made = rec_made + (rr and rr.out or 0) * KIND.FC.amount(pr) end
+        end
+        for _, ig in ipairs(rp.ingredients) do
+          local ik = ig.type .. "/" .. ig.name
+          if ik ~= k then
+            local e = by_in[ik] or { typ = ig.type, name = ig.name, v = 0, via = {} }
+            by_in[ik] = e
+            e.v = e.v + cyc * ig.amount
+            e.via[#e.via + 1] = rn
+          end
+        end
+      end
+      if role == "use" or role == "both" then
+        for _, ig in ipairs(rp.ingredients) do
+          if ig.type .. "/" .. ig.name == k then
+            local v = cyc * ig.amount
+            rec_used = rec_used + v
+            local mp = rp.main_product or rp.products[1]
+            local n = (live and live.n) or 0
+            local full = ((live and live.want) or 0) * 60 / math.max(rp.energy, 1e-6) * ig.amount
+            need = need + full
+            right[#right + 1] = { typ = mp and mp.type or "item", name = mp and mp.name or rn, rn = rn, v = v, n = n,
+              w = live and live.w or 0, wx = live and live.wx or 0, full = full, gap = math.max(0, full - v) }
+          end
+        end
+      end
+    end
+  end
+  for _, e in pairs(by_in) do left[#left + 1] = e end
+  local other_src = made - rec_made
+  if rates and other_src > made * 0.02 and other_src > 0.5 then left[#left + 1] = { other = "src", v = other_src } end
+  if not next(fc.rel) or (rates and rec_made <= 0 and made > 0 and #left == 0) then left[#left + 1] = { other = "src", v = made } end
+  local other_use = used - rec_used
+  if rates and other_use > used * 0.02 and other_use > 0.5 then right[#right + 1] = { other = "use", v = other_use } end
+  need = need + math.max(0, other_use)
+  table.sort(left, function(a, b) return a.v > b.v end)
+  -- users with the biggest gap (could take, minus takes) first, then by what they take
+  table.sort(right, function(a, b)
+    local ga, gb = a.gap or 0, b.gap or 0
+    if math.abs(ga - gb) > 1e-6 then return ga > gb end
+    return a.v > b.v
+  end)
+
+  local body = f.add { type = "flow", direction = "horizontal" }
+  body.style.horizontal_spacing = 12
+  body.style.top_margin = 6
+  local function column(title, items, page_key, side)
+    local col = body.add { type = "flow", direction = "vertical" }
+    col.style.width = 240
+    col.style.vertical_spacing = 6
+    local h = col.add { type = "label", caption = { title } }
+    h.style.font_color = { 0.6, 0.6, 0.6 }
+    local P = KIND.FC.PAGE
+    local pages = math.max(1, math.ceil(#items / P))
+    local pg = math.min(fc[page_key] or 1, pages)
+    fc[page_key] = pg
+    for idx = (pg - 1) * P + 1, math.min(#items, pg * P) do
+      local it = items[idx]
+      local box = col.add { type = "frame", style = "inside_shallow_frame_with_padding", direction = "horizontal" }
+      box.style.width = 240
+      if it.other then
+        local v = box.add { type = "flow", direction = "vertical" }
+        v.add { type = "label", caption = { it.other == "src" and "production-plus.fc-other-src" or "production-plus.fc-other-use" } }
+        v.add { type = "label", caption = KIND.FC.fmt(fc, it.v) }
+      else
+        local key = it.typ == "fluid" and (it.name .. "|*") or (it.name .. "|" .. (fc.q or "*"))
+        local b = box.add { type = "sprite-button", style = "slot_button", sprite = KIND.FC.sprite(it.typ, it.name),
+          tags = { pp = "fc_go", key = key }, tooltip = { "production-plus.fc-go-tip", KIND.FC.lname(it.typ, it.name) } }
+        b.style.size = 36
+        local v = box.add { type = "flow", direction = "vertical" }
+        v.style.left_margin = 6
+        v.add { type = "label", caption = KIND.FC.lname(it.typ, it.name) }
+        local total = side == "right" and used or made
+        local share = total > 0 and string.format(" · %d%%", math.floor(it.v / total * 100 + 0.5)) or ""
+        local l2 = v.add { type = "label", caption = (rates and KIND.FC.fmt(fc, it.v) or "…") .. (rates and side == "right" and share or "") }
+        l2.style.font_color = { 0.75, 0.75, 0.75 }
+        if side == "left" and it.via and #it.via == 1 then
+          local rp = prototypes.recipe[it.via[1]]
+          local l3 = v.add { type = "label", caption = { "production-plus.fc-via", rp and rp.localised_name or it.via[1] } }
+          l3.style.font_color = { 0.5, 0.5, 0.5 }
+          l3.style.font = "default-small"
+        elseif side == "right" and it.n and it.n > 0 then
+          if rates and it.full and it.full > 0 then
+            -- takes / could take, as a bar
+            local pb = v.add { type = "progressbar", value = math.min(1, it.v / it.full) }
+            pb.style.width = 170
+            pb.style.height = 6
+            pb.style.color = (it.v < it.full * 0.9) and { 0.89, 0.3, 0.29 } or { 0.45, 0.8, 0.4 }
+            pb.tooltip = { "production-plus.fc-could", KIND.FC.fmt(fc, it.v), KIND.FC.fmt(fc, it.full), math.floor(it.v / it.full * 100 + 0.5) }
+            local lc = v.add { type = "label", caption = { "production-plus.fc-could", KIND.FC.fmt(fc, it.v), KIND.FC.fmt(fc, it.full), math.floor(it.v / it.full * 100 + 0.5) } }
+            lc.style.font = "default-small"
+            lc.style.font_color = { 0.6, 0.6, 0.6 }
+          end
+          local l3 = v.add { type = "label", caption = (it.w - it.wx > 0)
+            and { "production-plus.fc-waiting2", it.wx, it.n, KIND.FC.lname(fc.typ, fc.name), it.w - it.wx }
+            or { "production-plus.fc-waiting", it.wx, it.n, KIND.FC.lname(fc.typ, fc.name) } }
+          l3.style.font = "default-small"
+          l3.style.font_color = (it.wx > it.n * 0.25) and { 0.89, 0.3, 0.29 } or (it.wx > 0 and { 0.91, 0.64, 0.23 } or { 0.5, 0.5, 0.5 })
+        end
+      end
+    end
+    if pages > 1 then
+      local pf = col.add { type = "flow", direction = "horizontal" }
+      pf.style.vertical_align = "center"
+      pf.add { type = "button", caption = "◀", style = "tool_button", tags = { pp = "fc_page", k = page_key, d = -1 } }
+      pf.add { type = "label", caption = { "production-plus.fc-page", pg, pages, #items } }
+      pf.add { type = "button", caption = "▶", style = "tool_button", tags = { pp = "fc_page", k = page_key, d = 1 } }
+    end
+    if #items == 0 then
+      local l = col.add { type = "label", caption = { "production-plus.fc-none" } }
+      l.style.font_color = { 0.5, 0.5, 0.5 }
+    end
+  end
+  column("production-plus.fc-made-from", left, "pl", "left")
+  -- the item in the middle
+  local mid = body.add { type = "frame", style = "inside_shallow_frame_with_padding", direction = "vertical" }
+  mid.style.width = 230
+  local top = mid.add { type = "flow", direction = "horizontal" }
+  top.style.vertical_align = "center"
+  local ib = top.add { type = "sprite-button", style = "slot_button", sprite = KIND.FC.sprite(fc.typ, fc.name) }
+  ib.style.size = 40
+  ib.ignored_by_interaction = true
+  local nm = top.add { type = "label", caption = KIND.FC.lname(fc.typ, fc.name) }
+  nm.style.font = "default-large-semibold"
+  nm.style.left_margin = 6
+  local function row(cap, val, color)
+    local r = mid.add { type = "flow", direction = "horizontal" }
+    local a = r.add { type = "label", caption = { cap } }
+    a.style.font_color = { 0.6, 0.6, 0.6 }
+    local sp = r.add { type = "empty-widget" }
+    sp.style.horizontally_stretchable = true
+    local b = r.add { type = "label", caption = val }
+    if color then b.style.font_color = color end
+  end
+  row("production-plus.fc-made", KIND.FC.fmt(fc, made))
+  row("production-plus.fc-used", KIND.FC.fmt(fc, used))
+  if rates then
+    row("production-plus.fc-needed", KIND.FC.fmt(fc, need))
+    local short = need - made
+    local starving, top = 0, nil
+    for _, it in ipairs(right) do
+      starving = starving + (it.wx or 0)
+      if it.gap and it.gap > 0 and (not top or it.gap > top.gap) and not it.other then top = it end
+    end
+    local why
+    if short > math.max(0.5, made * 0.005) then
+      row("production-plus.fc-short", KIND.FC.fmt(fc, short), { 0.89, 0.3, 0.29 })
+      if top then
+        why = { "production-plus.fc-why-user", KIND.FC.lname(top.typ, top.name), KIND.FC.fmt(fc, top.gap), top.wx or 0 }
+      end
+      why = { "", why or "", why and "\n" or "", { "production-plus.fc-why-make", KIND.FC.fmt(fc, need), KIND.FC.fmt(fc, made) } }
+    else
+      row("production-plus.fc-enough", "+" .. KIND.FC.fmt(fc, made - need), { 0.45, 0.8, 0.4 })
+      if starving > 0 then why = { "production-plus.fc-why-arrive", starving } end
+    end
+    if why then
+      local wl = mid.add { type = "label", caption = why }
+      wl.style.single_line = false
+      wl.style.maximal_width = 210
+      wl.style.font = "default-small"
+      wl.style.font_color = { 0.85, 0.75, 0.55 }
+      wl.style.top_margin = 4
+    end
+  else
+    row("production-plus.fc-needed", "…")
+  end
+  column("production-plus.fc-used-by", right, "pr", "right")
+end
+function KIND.FC.click(player, st, action, tags, e)
+  if action == "fc_close" then KIND.FC.close(player, st)
+  elseif action == "fc_back" then
+    local fc = st.fc
+    if fc and fc.prev then KIND.FC.open(player, st, fc.prev, true) end
+  elseif action == "fc_unit" then
+    if st.fc then st.fc.unit = tags.u; KIND.FC.build(player, st) end
+  elseif action == "fc_go" then
+    KIND.FC.open(player, st, tags.key)
+  elseif action == "fc_page" then
+    local fc = st.fc
+    if fc then fc[tags.k] = math.max(1, (fc[tags.k] or 1) + tags.d); KIND.FC.build(player, st) end
+  end
+end
+function KIND.flow_open(player, st, key)
+  KIND.FC.open(player, st, key)
+end
+-- The overview window: a toggle button beside a graph opens a small movable window showing
+-- the graph's whole time scale at the default view, with a box where the graph is looking.
+-- One graph's overview at a time. Click it to go there; click the box to pick it up, move the
+-- mouse to drag it, click again to put it down; while it's held the wheel resizes it (plain:
+-- both ways, Ctrl: time, Shift: height).
+KIND.OVW = "pp_ovw"
+KIND.OVW_CS = 5   -- px per hover cell
+function KIND.ov_kill(g)
+  local ov = g.ov
+  if not ov then return end
+  for _, o in ipairs(ov.items or {}) do
+    local obj = type(o) == "table" and o.obj or o   -- (the old in-graph strip kept {t, a, b, obj})
+    if obj and obj.valid then obj.destroy() end
+  end
+  for _, k in ipairs({ "box", "boxf" }) do if ov[k] and ov[k].valid then ov[k].destroy() end end
+  g.ov = nil
+end
+-- once: drawings the old in-graph strip (test builds s6f-s6g) left behind on the graph surface
+-- (it drew on the "cursor" layer; nothing else here does)
+function KIND.ov_purge()
+  if storage.pp_ov_purged then return end
+  storage.pp_ov_purged = true
+  local ok, all = pcall(rendering.get_all_objects, script.mod_name)
+  if not ok or not all then return end
+  for _, o in pairs(all) do
+    if o.valid then
+      local lok, layer = pcall(function() return o.render_layer end)
+      if lok and layer == "cursor" then o.destroy() end
+    end
+  end
+end
+function KIND.ov_build(st, g, pi)
+  KIND.ov_kill(g)
+  local O, Wv, Hv = st.gov_O, st.gov_W, st.gov_H
+  if not (O and g.ymax) then return end
+  local surface, players = graph_surface(), { pi }
+  local function at(x, y) return { O.x + x * PX, O.y + y * PX } end
+  local x0, x1, y0, y1 = 2, Wv - 2, 2, Hv - 2
+  local hs = y1 - y0
+  local fhi = g.yfull or g.ymax
+  local flo = g.signed and -fhi or math.min(0, g.ymin or 0)
+  if fhi <= flo then fhi = flo + 1 end
+  local ov = { x0 = x0, x1 = x1, y0 = y0, y1 = y1, hs = hs, flo = flo, fhi = fhi, items = {}, t = game.tick,
+    qh = math.floor(g.frz_nq or now_q(st)), O = O }
+  local items = ov.items
+  items[#items + 1] = rendering.draw_rectangle { color = CLR.GRAPH_BG, filled = true,
+    left_top = at(0, 0), right_bottom = at(Wv, Hv), surface = surface, players = players }
+  -- faint grid: quarters of the height, tenths of the time
+  for k = 1, 3 do
+    local y = y1 - k * hs / 4
+    items[#items + 1] = rendering.draw_line { color = CLR.GRID, width = 1, from = at(x0, y), to = at(x1, y), surface = surface, players = players }
+  end
+  for k = 1, 9 do
+    local x = x0 + k * (x1 - x0) / 10
+    items[#items + 1] = rendering.draw_line { color = CLR.GRID, width = 1, from = at(x, y0), to = at(x, y1), surface = surface, players = players }
+  end
+  -- the lines, thinned to about one point every 3 px: the picked ones, else the first six
+  local pick = {}
+  local any = g.sel and next(g.sel)
+  local count = 0
+  for si, d in ipairs(g.descs) do
+    if not d.pl and (any and g.sel[d.key] or (not any and count < 6)) then pick[#pick + 1] = si; count = count + 1 end
+  end
+  local W = x1 - x0
+  local np = math.max(8, math.floor(W / 3))
+  for _, si in ipairs(pick) do
+    local vals = g.vals[si]
+    local col = g.descs[si].color or LINE_COLORS[si]
+    local px, py
+    for k = 0, np do
+      local q = ov.qh - POINTS + 1 + math.floor(k * (POINTS - 1) / np + 0.5)
+      local v = vals and vals[q]
+      if v then
+        local f = math.max(0, math.min(1, (v - flo) / (fhi - flo)))
+        local x, y = x0 + k * W / np, y1 - 2 - f * (hs - 4)
+        if px then
+          items[#items + 1] = rendering.draw_line { color = col, width = 1, from = at(px, py), to = at(x, y), surface = surface, players = players }
+        end
+        px, py = x, y
+      else
+        px = nil
+      end
+    end
+  end
+  ov.boxf = rendering.draw_rectangle { color = { r = 0.1, g = 0.08, b = 0.02, a = 0.12 }, filled = true,
+    left_top = at(0, 0), right_bottom = at(0, 0), surface = surface, players = players }
+  ov.box = rendering.draw_rectangle { color = { r = 0.98, g = 0.78, b = 0.3, a = 1 }, filled = false, width = 1,
+    left_top = at(0, 0), right_bottom = at(0, 0), surface = surface, players = players }
+  g.ov = ov
+  KIND.ov_box(st, g)
+end
+-- the box: where the graph is looking now
+function KIND.ov_box(st, g)
+  local ov = g.ov
+  if not ov then return end
+  local O = ov.O
+  local function at(x, y) return { O.x + x * PX, O.y + y * PX } end
+  local W = ov.x1 - ov.x0
+  local camq = KIND.cam_q(g, now_q(st))
+  local r = ov.x1 - (ov.qh - camq) / (POINTS - 1) * W
+  local l = r - ((g.vspan or KIND.vp(g)) - 1) / (POINTS - 1) * W
+  l, r = math.max(ov.x0, math.min(ov.x1, l)), math.max(ov.x0, math.min(ov.x1, r))
+  local function fy(v) return ov.y1 - 2 - math.max(0, math.min(1, (v - ov.flo) / (ov.fhi - ov.flo))) * (ov.hs - 4) end
+  local dlo = g.ymin or (g.signed and -g.ymax or 0)
+  local top, bot = fy(g.ymax), fy(dlo)
+  if bot - top < 3 then top, bot = top - 1.5, bot + 1.5 end
+  if r - l < 3 then l, r = l - 1.5, r + 1.5 end
+  ov.bx = { l, top, r, bot }
+  if ov.box.valid then ov.box.left_top, ov.box.right_bottom = at(l, top), at(r, bot) end
+  if ov.boxf.valid then ov.boxf.left_top, ov.boxf.right_bottom = at(l, top), at(r, bot) end
+end
+function KIND.ov_graph(st, zk)
+  for _, x in pairs(KIND.all_graphs(st)) do if x.zkey == zk and x.cam and x.cam.valid then return x end end
+end
+function KIND.ovw_close(player, st)
+  local f = player.gui.screen[KIND.OVW]
+  if f and f.valid then f.destroy() end
+  for _, g in pairs(KIND.all_graphs(st)) do KIND.ov_kill(g) end
+  local was = st.gov
+  st.gov, st.ov_grab = nil, nil
+  if was then KIND.ovw_toggles(st) end
+end
+-- the overview stays on top of the production window (clicks and rebuilds bring that forward)
+function KIND.ovw_front(player)
+  local f = player and player.valid and player.gui.screen[KIND.OVW]
+  if f and f.valid then f.bring_to_front() end
+end
+function KIND.ovw_toggles(st)
+  for zk, px in pairs(st.gz_px or {}) do
+    if px.ov and px.ov.valid then pcall(function() px.ov.toggled = (st.gov == zk) end) end
+  end
+end
+function KIND.ovw_open(player, st, zk)
+  local g = KIND.ov_graph(st, zk)
+  KIND.ovw_close(player, st)
+  if not g then return end
+  local Wv = math.max(160, math.floor(g.w * 0.5))
+  local Hv = math.max(64, math.floor(gh(g) * 0.5))
+  local f = player.gui.screen.add { type = "frame", name = KIND.OVW, direction = "vertical" }
+  local tb = f.add { type = "flow", direction = "horizontal" }
+  tb.drag_target = f
+  local tl = tb.add { type = "label", caption = { "production-plus.ovw-title" }, style = "frame_title" }
+  tl.drag_target = f
+  tl.ignored_by_interaction = true
+  local fill = tb.add { type = "empty-widget", style = "draggable_space_header" }
+  fill.style.horizontally_stretchable = true
+  fill.style.height = 24
+  fill.style.minimal_width = 16
+  fill.drag_target = f
+  tb.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close", tags = { pp = "gov_close" },
+    tooltip = { "production-plus.ovw-close" } }
+  local O = { x = -1000, y = player.index * 80 }
+  local cam = f.add { type = "camera", position = { O.x + Wv * PX / 2, O.y + Hv * PX / 2 }, surface_index = graph_surface().index,
+    zoom = KIND.fit_zoom(player), tooltip = { "production-plus.ovw-tip" } }
+  cam.style.width, cam.style.height = Wv, Hv
+  local CS = KIND.OVW_CS
+  local colf = cam.add { type = "flow", direction = "vertical" }
+  colf.style.vertical_spacing = 0
+  for yy = 0, Hv - 1, CS do
+    local row = colf.add { type = "flow", direction = "horizontal" }
+    row.style.horizontal_spacing = 0
+    for xx = 0, Wv - 1, CS do
+      local c = row.add { type = "empty-widget", raise_hover_events = true,
+        tags = { pp = "ovc", zk = zk, x = xx + math.min(CS, Wv - xx) / 2, y = yy + math.min(CS, Hv - yy) / 2 } }
+      c.style.width, c.style.height = math.min(CS, Wv - xx), math.min(CS, Hv - yy)
+    end
+  end
+  local mw = player.gui.screen[WINDOW]
+  if st.gov_loc then f.location = st.gov_loc
+  elseif mw and mw.valid and mw.location then f.location = { x = mw.location.x + 60, y = mw.location.y + 120 } end
+  st.gov, st.gov_O, st.gov_W, st.gov_H = zk, O, Wv, Hv
+  KIND.ov_build(st, g, player.index)
+  KIND.ovw_toggles(st)
+end
+-- move the view so the spot under the mouse in the overview is in its middle (it glides there)
+function KIND.ov_go(st, g, gx, gy)
+  local ov = g.ov
+  if not ov then return end
+  local W = ov.x1 - ov.x0
+  if (g.xz or 1) > 1.01 or g.vspan then
+    local qc = ov.qh - (ov.x1 - gx) / W * (POINTS - 1)
+    local span = (g.vspan or KIND.vp(g)) - 1
+    local R = (g.frz_nq or now_q(st)) - (qc + span / 2)
+    R = math.max(0, math.min(POINTS - KIND.vp(g), R))
+    g.st_to, g.vspan = nil, nil
+    g.pan_left = R - KIND.view_r(g)
+  end
+  if (g.zoom or 1) > 1 and g.zkey then
+    local v = ov.flo + (ov.y1 - 2 - gy) / (ov.hs - 4) * (ov.fhi - ov.flo)
+    KIND.ov_anchor(st, g.zkey, v)
+  end
+end
+function KIND.ov_anchor(st, zk, v)
+  KIND.set_follow(st, zk, nil)
+  local an = { v = v, f = 0.5, free = true }   -- (exactly here, not rounded to the grid)
+  st.ganchor = st.ganchor or {}
+  st.ganchor[zk] = an
+  if st.gpan then st.gpan[zk] = nil end
+  for _, x in pairs(KIND.all_graphs(st)) do
+    if x.zkey == zk then x.anchor, x.pan, x.yglide, x.dirty = an, nil, true, true end
+  end
+end
+-- the wheel while the box is held: resize it (plain: both ways, "ctrl": time, "shift": height)
+function KIND.ovw_wheel(player, st, d, mode)
+  local zk = st.ov_grab
+  local g = zk and KIND.ov_graph(st, zk)
+  if not g then st.ov_grab = nil return end
+  if mode ~= "shift" then KIND.spread_all(player, st, d, zk, 0.5) end
+  if mode ~= "ctrl" then
+    if g.ymax then KIND.ov_anchor(st, zk, ((g.ymin or (g.signed and -g.ymax or 0)) + g.ymax) / 2) end
+    local z = st.gzoom and st.gzoom[zk] or 1
+    if not (d < 0 and z <= 1) then
+      KIND.zoom_click(player, st, zk, d, false, st.ganchor and st.ganchor[zk])
+      if (st.gzoom and st.gzoom[zk] or 1) <= 1 then KIND.zoom_click(player, st, zk, -1, true) end
+    end
+  end
+  if player.gui.screen[WINDOW] then graph_tick(player, st, true) end
+end
+function KIND.ovw_click(player, st, e, tags)
+  local g = KIND.ov_graph(st, tags.zk)
+  if not (g and g.ov) then return end
+  local bx = g.ov.bx
+  if st.ov_grab or e.button == defines.mouse_button_type.right then
+    st.ov_grab = nil
+  elseif bx and tags.x >= bx[1] - 4 and tags.x <= bx[3] + 4 and tags.y >= bx[2] - 4 and tags.y <= bx[4] + 4 then
+    st.ov_grab = tags.zk
+  else
+    KIND.ov_go(st, g, tags.x, tags.y)
+  end
+  if player.gui.screen[WINDOW] then graph_tick(player, st, true) end
+end
+-- The live tip: between samples each line carries on from its newest point to the right edge
+-- (now), easing toward the newest value, so the graph flows instead of stepping a point at a time.
+function KIND.tip_kill(g)
+  for _, o in pairs(g.tips or {}) do if o.valid then o.destroy() end end
+  g.tips, g.tipv = nil, nil
+end
+-- the pieces a segment is drawn with (one line, or KIND.SMOOTH_S on curved graphs), in order
+function KIND.seg_pieces(g, si, q)
+  local first = g.segs[si] and g.segs[si][q]
+  if not first then return nil end
+  local out = { first }
+  for _, ob in ipairs(g.segx and g.segx[si] and g.segx[si][q] or {}) do out[#out + 1] = ob end
+  return out
+end
+-- set a drawn segment's shape: from value a at q-1 to b at q, starting at fraction f0 (clipped)
+function KIND.seg_shape(g, o, si, q, a, b, f0)
+  local pcs = KIND.seg_pieces(g, si, q)
+  if not pcs then return end
+  local xa, xb = world_x(g, o, q - 1), world_x(g, o, q)
+  local function y(v) return o.y + ypx(g, v) * PX end
+  f0 = f0 or 0
+  if #pcs == 1 then
+    local ob = pcs[1]
+    if ob.valid then
+      local va = a + (b - a) * f0
+      ob.from, ob.to = { xa + (xb - xa) * f0, y(va) }, { xb, y(b) }
+      ob.visible = f0 < 1
+    end
+    return
+  end
+  local S = #pcs
+  for k = 1, S do
+    local ob = pcs[k]
+    if ob.valid then
+      local ta, tb = (k - 1) / S, k / S
+      if tb <= f0 then ob.visible = false
+      else
+        if ta < f0 then ta = f0 end
+        ob.from = { xa + (xb - xa) * ta, y(KIND.cosv(a, b, ta)) }
+        ob.to = { xa + (xb - xa) * tb, y(KIND.cosv(a, b, tb)) }
+        ob.visible = true
+      end
+    end
+  end
+end
+KIND.TIP_MAX = 12   -- lines: busier graphs don't get tips (each one is a write every tick)
+function KIND.tip_step(st, g, pi, slot)
+  if not (g.base and g.qhead and g.vals) or g.xoff or g.pause_q or g.frz_n or g.vspan or g.xsub or g.pan_left
+    or g.no_x or #g.descs > KIND.TIP_MAX then
+    if g.tips then KIND.tip_kill(g) end
+    g.headv = nil
+    return
+  end
+  local o = graph_origin(pi, slot)
+  local nq = now_q(st)
+  local qh = g.qhead
+  if nq < qh then return end
+  g.tips, g.tipv, g.headv = g.tips or {}, g.tipv or {}, g.headv or {}
+  local newhead = g.head_q ~= qh
+  g.head_q = qh
+  local xa, xb = world_x(g, o, qh), world_x(g, o, nq)
+  local surface = graph_surface()
+  for si, desc in ipairs(g.descs) do
+    local vals = g.vals[si]
+    local v = vals and vals[qh]
+    local obj = g.tips[si]
+    if v and not desc.own and not desc.signcolor then
+      -- the newest point eases to its value (a new one starts from where the tip was)
+      local hv = g.headv[si]
+      if newhead or not hv then hv = g.tipv[si] or v end
+      local was = hv
+      hv = hv + (v - hv) * 0.2
+      if math.abs(v - hv) < math.abs(v) * 1e-4 + 1e-9 then hv = v end
+      g.headv[si] = hv
+      local a = vals[qh - 1]
+      -- (only reshaped while it moves, or when a new point lands)
+      if a and (newhead or hv ~= was or hv ~= v) then KIND.seg_shape(g, o, si, qh, a, hv) end
+      local tv = g.tipv[si] or hv
+      tv = tv + (hv - tv) * 0.2
+      g.tipv[si] = tv
+      local from, to = { xa, o.y + ypx(g, hv) * PX }, { xb, o.y + ypx(g, tv) * PX }
+      if obj and obj.valid then
+        obj.from, obj.to = from, to
+      else
+        local color, width = seg_style(g, si)
+        g.tips[si] = rendering.draw_line { color = color, width = width, from = from, to = to, surface = surface, players = { pi },
+          dash_length = desc.dash and 3 * PX or nil, gap_length = desc.dash and 3 * PX or nil }
+      end
+    elseif obj and obj.valid then
+      obj.destroy()
+      g.tips[si] = nil
+    end
+  end
+end
+-- The oldest segment is trimmed exactly at the plot's left edge (and older ones hidden), so the
+-- lines don't run under the axis labels as the graph scrolls.
+function KIND.clip_left(g, o, camq)
+  if not (g.base and g.vals) then return end
+  local ql = camq - ((g.vspan or KIND.vp(g)) - 1)
+  local qa = math.floor(ql)
+  local f = ql - qa
+  for si, segs in pairs(g.segs or {}) do
+    for q = qa - 3, qa do
+      for _, ob in ipairs(KIND.seg_pieces(g, si, q) or {}) do if ob.valid then ob.visible = false end end
+    end
+    local vals = g.vals[si]
+    local a, b = vals and vals[qa], vals and vals[qa + 1]
+    if a and b and segs[qa + 1] then KIND.seg_shape(g, o, si, qa + 1, a, b, f) end
+  end
+  for q = qa - 3, qa + 1 do
+    local gp = g.gaps and g.gaps[q]
+    if gp and gp.valid then gp.visible = false end
+    for _, ob in ipairs(g.gapx and g.gapx[q] or {}) do if ob.valid then ob.visible = false end end
+  end
+end
+-- an axis label in watts with as many decimals as the step needs (2.705 GW, 2.710 GW)
+function KIND.fmt_w(v, step)
+  local a = math.abs(v)
+  local pf, sx = 1, ""
+  for _, p in ipairs({ { 1e12, "T" }, { 1e9, "G" }, { 1e6, "M" }, { 1e3, "k" } }) do
+    if a >= p[1] then pf, sx = p[1], p[2] break end
+  end
+  local d = 1
+  if step and step > 0 then d = math.max(1, math.min(4, math.ceil(-math.log(step / pf, 10) - 1e-9))) end
+  if pf == 1 then d = 0 end
+  return string.format("%." .. d .. "f %sW", v / pf, sx)
+end
+-- the view's right edge, in points back from now (offset + glide fraction)
+function KIND.view_r(g) return (g.xoff or 0) + (g.xsub or 0) end
+function KIND.set_view_r(st, g, R)
+  R = math.max(0, R)
+  local I = math.floor(R)
+  local xs = (R - I > 1e-6) and (R - I) or nil
+  if xs ~= g.xsub then g.xsub = xs end
+  if g.pause_q then
+    local held = (g.xoff or 0) - (g.pause_off or 0)   -- time since the hold began
+    if I ~= g.xoff then g.pause_off, g.xoff, g.dirty = I - held, I, true end
+  else
+    local off = I > 0 and I or nil
+    if off ~= g.xoff then
+      g.xoff, g.dirty = off, true
+      if g.xkey then st.gxoff = st.gxoff or {}; st.gxoff[g.xkey] = off end
+    end
+  end
+end
+KIND.ST_TICKS = 15   -- a stretch takes a quarter second
+-- Ctrl+wheel: stretch (or squeeze) the time axis of the graph under the mouse, smoothly,
+-- keeping the moment under the cursor where it is
+function KIND.spread_all(player, st, d, zk, fo)
+  for _, g in pairs(KIND.all_graphs(st)) do
+    if g.xkey and not g.no_x and (not zk or g.xkey == zk or g.zkey == zk) then
+      local cur = g.vspan and (POINTS / g.vspan) or (g.xz or 1)
+      local to = math.max(1, math.min(16, (g.st_to or g.xz or 1) * (d > 0 and 1.5 or 1 / 1.5)))
+      if to < 1.05 then to = 1 end
+      if math.abs(to - cur) > 1e-3 then
+        -- where the mouse is across the plot (none: the right edge, now)
+        local x0, x1 = gml(g), g.w - KIND.gmr(g)
+        local mx = g.xh and g.xh.sx
+        local f = fo or ((mx and x1 > x0) and math.max(0, math.min(1, (mx - x0) / (x1 - x0)))) or 1
+        local V = g.vspan or KIND.vp(g)
+        g.st_from, g.st_to, g.st_t0, g.st_f = cur, to, game.tick, f
+        g.st_T = KIND.view_r(g) + (1 - f) * (V - 1)   -- points back from now under the mouse
+        g.pan_left, g.pvis = nil, nil
+      end
+    end
+  end
+end
+function KIND.stretch_step(st, g)
+  local t = (game.tick - g.st_t0 + 1) / KIND.ST_TICKS
+  local done = t >= 1
+  local e = done and 1 or (1 - (1 - t) ^ 3)   -- quick, then settling
+  local z = g.st_from * (g.st_to / g.st_from) ^ e
+  local V = POINTS / z
+  local R = g.st_T - (1 - g.st_f) * (V - 1)
+  if done then
+    local to = g.st_to
+    g.st_from, g.st_to, g.st_t0, g.st_f, g.st_T, g.vspan = nil, nil, nil, nil, nil, nil
+    g.xz = to > 1.001 and to or nil
+    st.gxz = st.gxz or {}
+    if g.xkey then st.gxz[g.xkey] = g.xz end
+    R = g.xz and math.floor(R + 0.5) or 0
+    R = math.min(R, POINTS - KIND.vp(g))
+  else
+    g.vspan = V
+    R = math.min(R, POINTS - V)
+  end
+  KIND.set_view_r(st, g, R)
+  g.dirty = true
+end
+-- where the camera sits: now (or the paused now), less the offset and the glide's fraction
+function KIND.cam_q(g, nq)
+  local s = g.xsub or 0
+  if g.frz_nq then return g.frz_nq - (g.xoff or 0) - s end   -- paused: the moment it was paused
+  if g.pause_nq then
+    -- held: stays on the held moment, until that is as far back as the scale reaches; then it
+    -- moves on with the oldest data it can still show (the lines do the same)
+    return math.max(g.pause_nq - (g.pause_off or 0), nq - (POINTS - KIND.vp(g))) - s
+  end
+  return nq - (g.xoff or 0) - s
+end
+function KIND.spread_pan(player, st, d, zk)
+  st.gxoff = st.gxoff or {}
+  for _, g in pairs(KIND.all_graphs(st)) do
+    if g.xkey and (g.xz or 1) > 1 and (not zk or g.xkey == zk or g.zkey == zk) then
+      -- glide there over a few ticks (graph_tick moves it) instead of jumping
+      g.pan_left = (g.pan_left or 0) + d * math.max(1, KIND.vp(g) * 0.15)
+    end
+  end
+end
+function KIND.gz_reset(player, st, zk)
+  if st.gxz then st.gxz[zk] = nil end
+  if st.gxoff then st.gxoff[zk] = nil end
+  for _, g in pairs(KIND.all_graphs(st)) do
+    if g.xkey == zk then
+      g.xoff, g.dirty, g.xsub, g.pan_left, g.st_to, g.vspan = nil, true, nil, nil, nil, nil
+      g.pause_q, g.pause_nq, g.pause_off, g.fp_lock = nil, nil, nil, nil
+      g.frz_n, g.frz_nq = nil, nil
+    end
+  end
+  for _, g in pairs(KIND.all_graphs(st)) do if g.xkey == zk and g.xz then g.xz, g.dirty = nil, true end end
+  if (st.gzoom and st.gzoom[zk] or 1) > 1 then KIND.zoom_click(player, st, zk, -1, true) end
+  for _, g in pairs(KIND.all_graphs(st)) do if g.xkey == zk then KIND.graph_unselect(st, g); g.mark = nil; KIND.set_sel(g, KIND.gsel(st, g.panel, g.skind)) end end
+  if st.gmark then st.gmark[zk] = nil end
+  refresh(player, "sort")
+  graph_tick(player, st, true)
+end
+function KIND.step_up(player, st, g)
+  st.gxz = st.gxz or {}
+  local xk = g and g.xkey
+  -- a spread graph first shows more of its scale (half the stretch) before the scale steps up
+  if g and xk and (g.xz or 1) > 1.01 then
+    local nz = g.xz / 2
+    if nz < 1.4 then nz = nil end
+    st.gxz[xk], g.xz, g.dirty, g.step_done = nz, nz, true, nil
+    KIND.center_pins(st, g)
+    return false
+  end
+  local cur = st.scale
+  for i, sc in ipairs(SCALES) do
+    if sc.key == cur then
+      local nx = SCALES[i + 1]
+      if not nx or nx.key == "all" then return false end
+      -- spread: on the new scale, show the newest part so the oldest pin sits near the middle
+      if g and xk then
+        local oldest
+        for _, pin in pairs(g.pins or {}) do
+          for _, t in ipairs(KIND.pin_ts(pin)) do if not oldest or t < oldest then oldest = t end end
+        end
+        if oldest then
+          local z = SAMPLES * TICKS_PER_SAMPLE[nx.key] / (2 * math.max(60, game.tick - oldest))
+          st.gxz[xk] = (z > 1.4) and math.min(z, 16) or nil
+        end
+      end
+      st.scale = nx.key
+      st.fp_pending = game.tick
+      st.scales = type(st.scales) == "table" and st.scales or {}
+      st.scales[st.kind] = nx.key
+      build_window(player)
+      return true
+    end
+  end
+  return false
+end
+function KIND.gcmp_toggle(player, st, zk, el)
+  st.gcmp_on = st.gcmp_on or {}
+  st.gcmp_on[zk] = (not st.gcmp_on[zk]) or nil
+  local off = not st.gcmp_on[zk] or nil
+  for _, g in pairs(KIND.all_graphs(st)) do
+    if (g.xkey or g.zkey) == zk then
+      g.cmp_off = off
+    end
+  end
+  if not el then
+    local w = player.gui.screen[WINDOW]
+    local function find(e2)
+      if e2.tags and e2.tags.pp == "gcmp" and e2.tags.zk == zk then return e2 end
+      for _, c in pairs(e2.children) do local r = find(c) if r then return r end end
+    end
+    el = w and find(w)
+  end
+  if el and el.valid then
+    pcall(function() el.toggled = not off end)
+    el.tooltip = { "production-plus.gcmp-tip", { off and "production-plus.off" or "production-plus.on" } }
+  end
+end
+
 script.on_event(defines.events.on_gui_text_changed, function(e)
   local el = e.element
+  if el and el.valid and el.tags and el.tags.pp == "gkeys" then
+    KIND.keys_typed(game.get_player(e.player_index), get_state(e.player_index), el)
+    return
+  end
   if el and el.valid and el.tags and el.tags.pp == "pmin_text" then
     PW.set_min(game.get_player(e.player_index), get_state(e.player_index), el.tags.what, el.text, false, el.tags.bound)
     return
@@ -20834,12 +23872,18 @@ function KIND.keys_init()
 for name, f in pairs({
   ["pp-graph-up"] = function(p, st, zk) KIND.pan_click(p, st, zk, 1, false) end,
   ["pp-graph-down"] = function(p, st, zk) KIND.pan_click(p, st, zk, -1, false) end,
-  ["pp-graph-zoom-in"] = function(p, st, zk) KIND.mark_move(st, zk, 1) end,
-  ["pp-graph-zoom-out"] = function(p, st, zk) KIND.mark_move(st, zk, -1) end,
+  ["pp-wheel-spread-in"] = function(p, st, zk) KIND.spread_all(p, st, 1, zk) end,
+  ["pp-wheel-spread-out"] = function(p, st, zk) KIND.spread_all(p, st, -1, zk) end,
+  ["pp-wheel-time-back"] = function(p, st, zk) KIND.spread_pan(p, st, 1, zk) end,
+  ["pp-wheel-time-fwd"] = function(p, st, zk) KIND.spread_pan(p, st, -1, zk) end,
 }) do
   script.on_event(name, function(e)
     local player = game.get_player(e.player_index)
     local st = player and get_state(e.player_index)
+    if st and st.ov_grab and (name == "pp-wheel-spread-in" or name == "pp-wheel-spread-out") then
+      KIND.ovw_wheel(player, st, name == "pp-wheel-spread-in" and 1 or -1, "ctrl")   -- the held overview box: width only
+      return
+    end
     local zk = st and st.ghover
     if not zk then return end
     local live = false
@@ -20870,6 +23914,14 @@ script.on_event(defines.events.on_gui_hover, function(e)
     KIND.xh_set(game.get_player(e.player_index), st, el.tags.zk, el.tags.c, f, el)
     return
   end
+  if el and el.valid and el.tags and el.tags.pp == "ovc" then
+    local st = get_state(e.player_index)
+    if st.ov_grab == el.tags.zk then
+      local g = KIND.ov_graph(st, el.tags.zk)
+      if g then KIND.ov_go(st, g, el.tags.x, el.tags.y) end
+    end
+    return
+  end
   if el and el.valid and el.tags and el.tags.pp == "vul_mm" then get_state(e.player_index).vul_mm_hover = true return end
   if not (el and el.valid and el.tags and el.tags.pp == "pick") then return end
   apply_hover(get_state(e.player_index), el.tags.key)
@@ -20881,7 +23933,7 @@ script.on_event(defines.events.on_gui_leave, function(e)
     local st = get_state(e.player_index)
     if el.tags.pp == "gband" then
       if st.gband == el.tags.i then st.ghover, st.gband, st.gbandf = nil, nil, nil end
-      KIND.xh_off(st, el.tags.zk)
+      KIND.xh_off(st, el.tags.zk, el)
     elseif st.ghover == el.tags.zk and not st.gband then
       st.ghover = nil
     end
@@ -20904,6 +23956,54 @@ function GB.perf_new()
   return { list = p(), graph = p(), lsum = p(), gsum = p(), n = 0 }
 end
 -- /pp-power-check: the raw readings behind the Power tab, to confirm the units in a real save.
+-- /pp-clean: clears what Production Plus left in the save that it can rebuild: every drawing on
+-- its hidden graph surface (and the surface itself, recreated when a graph opens again), leftovers
+-- from test builds, and dead GUI / graph bookkeeping. Settings, pins kept per tab, recordings
+-- and overlays' own state stay. Says what it removed.
+commands.add_command("pp-clean", { "production-plus.clean-help" }, function(cmd)
+  local player = cmd.player_index and game.get_player(cmd.player_index)
+  if player and game.is_multiplayer() and not player.admin then
+    player.print({ "production-plus.clean-admin" })
+    return
+  end
+  local function size()
+    local ok, j = pcall(helpers.table_to_json, storage)
+    return ok and j and #j or 0
+  end
+  local before = size()
+  -- every window closed first (they hold drawings on the graph surface)
+  for _, p in pairs(game.players) do
+    if p.gui.screen[WINDOW] then pcall(function() p.opened = nil end) pcall(close_window, p) end
+    local f = p.gui.screen[KIND.OVW]
+    if f and f.valid then f.destroy() end
+    if p.gui.screen.pp_netwin then pcall(PW.nw_close, p) end
+  end
+  -- drawings: the graph surface's all go; elsewhere only counted
+  local gs = game.surfaces[GRAPH_SURFACE]
+  local on_graph, elsewhere = 0, 0
+  local ok, all = pcall(rendering.get_all_objects, script.mod_name)
+  for _, o in pairs(ok and all or {}) do
+    if o.valid then
+      if gs and o.surface == gs then o.destroy(); on_graph = on_graph + 1 else elsewhere = elsewhere + 1 end
+    end
+  end
+  if gs and gs.valid then pcall(game.delete_surface, gs) end
+  -- bookkeeping that is rebuilt (or no longer used)
+  local keys = 0
+  for _, st in pairs(storage.players or {}) do
+    for _, k in ipairs({ "graphs", "gz_px", "gsplit", "gmode", "gstash", "gtq", "ov_grab", "gov", "gov_O", "gov_W", "gov_H",
+      "pw_fc", "gkeys_click", "ghover", "gband", "gbandf", "gxrow" }) do
+      if st[k] ~= nil then st[k] = nil; keys = keys + 1 end
+    end
+    st.graphs = {}
+  end
+  storage.pp_ov_purged = true
+  local after = size()
+  local msg = { "production-plus.clean-done", on_graph, elsewhere, keys,
+    string.format("%.1f", before / 1024), string.format("%.1f", after / 1024) }
+  if player then player.print(msg) else game.print(msg) end
+end)
+
 commands.add_command("pp-power-check", { "production-plus.power-check-help" }, function(cmd)
   local player = cmd.player_index and game.get_player(cmd.player_index)
   if not player then return end
@@ -20936,12 +24036,20 @@ end)
 -- and one rare heavy job per tick (relists, spawner totals, surface lists) so they never pile up.
 GB.W = { spoil = {}, pollution = false }
 function GB.watch_update()
+  -- the graphs' own surface must stay in daylight: something else (another mod looping over
+  -- every surface, a command) turning it off makes every graph dim
+  local gs = game.surfaces[GRAPH_SURFACE]
+  if gs and gs.valid and not gs.always_day then
+    gs.always_day = true
+    storage.pp_dayfix = { n = ((storage.pp_dayfix or {}).n or 0) + 1, tick = game.tick }
+  end
   local w = GB.W
   for k in pairs(w.spoil) do w.spoil[k] = nil end
   w.pollution = false
   for _, player in pairs(game.connected_players) do
     local st = storage.players and storage.players[player.index]
-    if st and st.zl and not (storage.open and storage.open[player.index] and player.gui.screen[WINDOW]) then
+    if st and st.zl and not (storage.open and storage.open[player.index] and player.gui.screen[WINDOW])
+        and not (player.gui.screen.pp_netwin and player.gui.screen.pp_netwin.valid) then
       GB.ZL.give(player, st)   -- (the window closed some other way: give the zoom back)
     end
     if st then
@@ -20977,7 +24085,11 @@ function GB.ZL.hold(player, st)
   if not (ok and z) then return end
   st.zl[ct] = lim or {}
   local fix = { zoom = z }
-  pcall(function() player.set_zoom_limits(ct, { closest = fix, furthest = fix, furthest_game_view = fix }) end)
+  -- only the wheel's range is pinned: the point where the game switches to the map view is
+  -- left as it was (pinning it at the current zoom could flip the view to the map)
+  local new = { closest = fix, furthest = fix }
+  if lim and lim.furthest_game_view then new.furthest_game_view = lim.furthest_game_view end
+  pcall(function() player.set_zoom_limits(ct, new) end)
 end
 function GB.ZL.give(player, st, ct)
   if not st.zl then return end
@@ -21053,6 +24165,140 @@ function GB.bg_prof.tick(tick)
   bp.n = 0
 end
 
+-- Export: Mod State. Everything someone fixing a report needs, as text: versions (every mod),
+-- the graphs' surface (a dim graph = it went dark), this player's window and graphs, the
+-- background work and the settings. Shown in a box to copy and saved to script-output.
+GB.MS_NAME = "pp_modstate"
+-- Refresh: build every Production Plus window again from scratch, with fresh graphs (their
+-- drawings, cameras, crosshairs and pins) on a graph surface back in daylight. Settings,
+-- selections, zoom and names are kept.
+function GB.refresh_ui(player, st)
+  local gs = graph_surface()
+  if gs and gs.valid then
+    if not gs.always_day then
+      gs.always_day = true
+      storage.pp_dayfix = { n = ((storage.pp_dayfix or {}).n or 0) + 1, tick = game.tick }
+    end
+    pcall(function() for _, force in pairs(game.forces) do force.set_surface_hidden(gs, true) end end)
+  end
+  local pole = st.nw and st.nw.pole and st.nw.pole.valid and st.nw.pole or nil
+  if st.nw then pcall(PW.nw_close, player) end
+  for _, nm in ipairs({ GB.MS_NAME, GB.WN.NAME }) do
+    local f = player.gui.screen[nm]
+    if f and f.valid then f.destroy() end
+  end
+  st.wn_open = nil
+  local was_open = player.gui.screen[WINDOW] ~= nil
+  local keep = st.settings_open
+  close_window(player)
+  st.settings_open = keep
+  if was_open or keep then build_window(player) end
+  if pole then pcall(PW.nw_open, player, st, pole) end
+  pcall(function() player.create_local_flying_text { text = { "production-plus.ui-refreshed" }, create_at_cursor = true } end)
+end
+function GB.ms_num(x) return type(x) == "number" and string.format("%.3f", x) or tostring(x) end
+function GB.ms_text(player, st)
+  local L = {}
+  local function add(...) L[#L + 1] = table.concat({ ... }, "") end
+  local function v(x) if x == nil then return "-" end return tostring(x) end
+  add("Production Plus - mod state")
+  local okm, mp = pcall(function() return game.is_multiplayer() end)
+  add("tick ", game.tick, "  player #", player.index, "  multiplayer ", okm and v(mp) or "?")
+  add("")
+  add("[mods]")
+  local names = {}
+  for nm in pairs(script.active_mods or {}) do names[#names + 1] = nm end
+  table.sort(names)
+  for _, nm in ipairs(names) do add("  ", nm, " ", script.active_mods[nm]) end
+  add("")
+  add("[graph surface]")
+  local gs = game.surfaces[GRAPH_SURFACE]
+  if gs and gs.valid then
+    add("  exists, always_day ", v(gs.always_day), ", freeze_daytime ", v(gs.freeze_daytime), ", daytime ", GB.ms_num(gs.daytime),
+      ", darkness ", GB.ms_num(gs.darkness))
+  else add("  missing (made again when a graph draws)") end
+  local fx = storage.pp_dayfix
+  add("  daylight put back ", fx and (fx.n .. " times, last at tick " .. fx.tick) or "never")
+  local ok, objs = pcall(function() return rendering.get_all_objects(script.mod_name) end)
+  add("  drawn objects ", ok and objs and #objs or "?")
+  add("")
+  add("[window]")
+  add("  open ", v(player.gui.screen[WINDOW] ~= nil), ", tab ", v(st.kind), ", view ", v(st.view), ", scale ", v(st.scale),
+    ", planet ", v(st.surface), ", settings open ", v(st.settings_open))
+  local okw, wm = pcall(window_mode, player)
+  add("  window mode ", v(wm), ", zoom held ", v(st.zl ~= nil))
+  add("")
+  add("[graphs]")
+  local keys = {}
+  for k in pairs(KIND.all_graphs(st)) do keys[#keys + 1] = k end
+  table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+  for _, k in ipairs(keys) do
+    local g = KIND.all_graphs(st)[k]
+    local segs = 0
+    for _, ss in pairs(g.segs or {}) do for _ in pairs(ss) do segs = segs + 1 end end
+    local sel = {}
+    for key in pairs(g.sel or {}) do sel[#sel + 1] = tostring(key) end
+    local pins = 0
+    for _ in pairs(g.pin_objs or {}) do pins = pins + 1 end
+    add("  ", tostring(k), ": panel ", v(g.panel), ", lines ", #(g.descs or {}), ", segments ", segs, ", ymax ", v(g.ymax),
+      ", camera ", v(g.cam and g.cam.valid), ", zoom ", v(g.zoom or 1), ", hover ", v(g.hover), ", selected [", table.concat(sel, " "),
+      "], pins ", pins, ", mark ", v(g.mark), ", crosshair ", v(g.xh ~= nil and not g.xh.hidden))
+  end
+  add("")
+  add("[background]")
+  local sp = 0
+  for _ in pairs(GB.W.spoil) do sp = sp + 1 end
+  add("  spoilage watched ", sp, ", pollution watched ", v(GB.W.pollution), ", perf on ", v(PERF[player.index] ~= nil))
+  local top = {}
+  for k, x in pairs(storage) do
+    local n = 0
+    if type(x) == "table" then for _ in pairs(x) do n = n + 1 end end
+    top[#top + 1] = { k = tostring(k), n = n }
+  end
+  table.sort(top, function(a, b) return a.n > b.n end)
+  local parts = {}
+  for i = 1, math.min(12, #top) do parts[#parts + 1] = top[i].k .. " " .. top[i].n end
+  add("  storage: ", table.concat(parts, ", "))
+  add("")
+  add("[settings]")
+  local sn = {}
+  pcall(function() for nm, pr in pairs(prototypes.mod_setting) do if pr.mod == script.mod_name then sn[#sn + 1] = nm end end end)
+  table.sort(sn)
+  for _, nm in ipairs(sn) do
+    local val
+    local okv = pcall(function()
+      local t = prototypes.mod_setting[nm].setting_type
+      val = (t == "runtime-per-user" and player.mod_settings[nm] or settings[t == "startup" and "startup" or "global"][nm]).value
+    end)
+    add("  ", nm, " = ", okv and tostring(val) or "?")
+  end
+  return table.concat(L, "\n")
+end
+function GB.ms_open(player, st)
+  local old = player.gui.screen[GB.MS_NAME]
+  if old then old.destroy() end
+  local text = GB.ms_text(player, st)
+  local saved = pcall(function() helpers.write_file("production-plus-state.txt", text, false, player.index) end)
+  local f = player.gui.screen.add { type = "frame", name = GB.MS_NAME, direction = "vertical", caption = { "production-plus.ms-title" } }
+  f.auto_center = true
+  f.add { type = "label", caption = { "production-plus.ms-how" } }.style.single_line = false
+  if saved then f.add { type = "label", caption = { "production-plus.ms-saved" } } end
+  local tb = f.add { type = "text-box", text = text }
+  tb.read_only = true
+  tb.word_wrap = false
+  tb.style.width, tb.style.height = 700, 420
+  local row = f.add { type = "flow", direction = "horizontal" }
+  local pad = row.add { type = "empty-widget" }
+  pad.style.horizontally_stretchable = true
+  row.add { type = "button", caption = { "production-plus.close" }, tags = { pp = "ms_close" } }
+  pcall(function() tb.focus(); tb.select_all() end)
+end
+commands.add_command("pp-state", { "production-plus.ms-help" }, function(cmd)
+  local player = cmd.player_index and game.get_player(cmd.player_index)
+  if not player then return end
+  GB.ms_open(player, get_state(player.index))
+end)
+
 commands.add_command("pp-perf", { "production-plus.perf-help" }, function(cmd)
   local player = cmd.player_index and game.get_player(cmd.player_index)
   if not player then return end
@@ -21065,7 +24311,7 @@ commands.add_command("pp-perf", { "production-plus.perf-help" }, function(cmd)
   end
 end)
 
-script.on_event(defines.events.on_tick, function(e)
+function KIND.on_tick_body(e)
   if storage.format ~= DATA_FORMAT then migrate() end
   if storage.anchors_dirty then
     storage.anchors_dirty = nil
@@ -21076,15 +24322,18 @@ script.on_event(defines.events.on_tick, function(e)
   GB.bg_prof.on = bp and true or nil
   if bp then
     bp.run("translate", translation_step)
-    if e.tick % EV.EVERY == 0 then
-      bp.run("record evo", EV.record, e.tick); bp.run("record pollution", PL.record, e.tick); bp.run("record power", PW.record, e.tick)
-    end
+    if e.tick % EV.EVERY == 0 then bp.run("record evo", EV.record, e.tick) end
+    bp.run("record pollution", PL.record, e.tick)
+    if e.tick % EV.EVERY == EV.EVERY / 2 then bp.run("record power", PW.record, e.tick) end
     bp.run("pollution scan", PL.bg, e.tick)
     bp.run("demolisher sight", EV.vul_background, e.tick)
     bp.run("vulcanus map", EV.vul_map_tick, e.tick)
     bp.run("click", EV.click_tick, e.tick)
     bp.run("groups", GR.tick, e.tick)
     bp.run("overlay tick", GR.ov_tick, e.tick)
+    bp.run("power radius", GR.pr_tick, e.tick)
+    bp.run("lightning rods", GR.lr_tick, e.tick)
+    bp.run("heat map", GR.hm_tick, e.tick)
     bp.run("overlay step", GR.ov_step)
     bp.run("logistics", LG.tick, e.tick)
     bp.run("close step", GR.close_step)
@@ -21095,13 +24344,18 @@ script.on_event(defines.events.on_tick, function(e)
     bp.tick(e.tick)
   else
     translation_step()
-    if e.tick % EV.EVERY == 0 then EV.record(e.tick); PL.record(e.tick); PW.record(e.tick) end
+    if e.tick % EV.EVERY == 0 then EV.record(e.tick) end
+    PL.record(e.tick)   -- (each planet on its own tick)
+    if e.tick % EV.EVERY == EV.EVERY / 2 then PW.record(e.tick) end
     PL.bg(e.tick)
     EV.vul_background(e.tick)
     EV.vul_map_tick(e.tick)
     EV.click_tick(e.tick)
     GR.tick(e.tick)
     GR.ov_tick(e.tick)
+    GR.pr_tick(e.tick)
+    GR.lr_tick(e.tick)
+    GR.hm_tick(e.tick)
     GR.ov_step()
     LG.tick(e.tick)
     GR.close_step()
@@ -21118,7 +24372,7 @@ script.on_event(defines.events.on_tick, function(e)
       open[index] = nil
       if player then
         local st = get_state(index)
-        if player.valid then GB.ZL.give(player, st) end
+        if player.valid and not (player.gui.screen.pp_netwin and player.gui.screen.pp_netwin.valid) then GB.ZL.give(player, st) end
         clear_graphs(st)
         st.views = {}
         st.pt_view = nil
@@ -21132,12 +24386,12 @@ script.on_event(defines.events.on_tick, function(e)
       local t = e.tick + index
       if perf then perf.list.reset() end
       if st.kind == "logistics" then
-        if t % FULL_INTERVAL == 0 and LG.refresh(player, st, true) == "rebuild" then build_window(player) end
+        if t % FULL_INTERVAL == 0 and GB.prof("tab lg refresh", LG.refresh, player, st, true) == "rebuild" then GB.prof("tab lg REBUILD", build_window, player) end
       elseif st.kind == "evolution" then
-        if t % FULL_INTERVAL == 0 then EV.refresh(player, st)
+        if t % FULL_INTERVAL == 0 then GB.prof("tab ev refresh", EV.refresh, player, st)
         elseif st.vul_sel and t % EV.V.SEL_EVERY == 0 then EV.vul_refresh(player, st, true) end
       elseif GB.is(st.kind) and st.view == "table" then
-        if t % (FULL_INTERVAL * 2) == 0 then GB.refresh(player, st)
+        if t % (FULL_INTERVAL * 2) == 0 then GB.prof("tab gb refresh", GB.refresh, player, st)
         elseif t % 6 == 0 and st.kind == "agriculture" then GB.gauge_tick(player, st) end
       elseif st.kind == "power" then
         local ps = power_state(st)
@@ -21147,13 +24401,14 @@ script.on_event(defines.events.on_tick, function(e)
           start_power_scan(player, st)
         end
         if ps.scan then
-          power_scan_step(st)
+          GB.prof("tab pw scan_step", power_scan_step, st)
         elseif ps.scan_started and e.tick - ps.scan_started >= PW.SCAN_INTERVAL then
-          start_power_scan(player, st)
+          GB.prof("tab pw scan_start", start_power_scan, player, st)
         end
-        if not ps.scan then PW.pg_step(player, st) end
-        if t % PW.LIST_INTERVAL == 0 then power_refresh(player, st) end
-        PW.fc_pan(st.power_view)
+        if not ps.scan then GB.prof("tab pw pg_step", PW.pg_step, player, st) end
+        if st.pw_tjob then GB.prof("tab pw types_step", PW.types_step, player, st) end
+        if t % PW.LIST_INTERVAL == 0 then GB.prof("tab pw refresh", power_refresh, player, st) end
+        GB.prof("tab pw fc_pan", PW.fc_pan, st.power_view)
       else
         continue_views(st)
         if st.view == "table" and (st.kind == "items" or st.kind == "fluids") then CAP.step(player, st) end
@@ -21174,8 +24429,13 @@ script.on_event(defines.events.on_tick, function(e)
         if perf.n >= 300 then
           perf.lsum.divide(perf.n)
           perf.gsum.divide(perf.n)
-          player.print { "production-plus.perf-report", perf.lsum, perf.gsum }
-          log { "production-plus.perf-report", perf.lsum, perf.gsum }
+          local bb = storage.pp_bench
+          if bb and bb.pi == index then
+            bb.lsum, bb.gsum = perf.lsum, perf.gsum   -- the benchmark writes these to its report
+          else
+            player.print { "production-plus.perf-report", perf.lsum, perf.gsum }
+            log { "production-plus.perf-report", perf.lsum, perf.gsum }
+          end
           perf.lsum = helpers.create_profiler(true)
           perf.gsum = helpers.create_profiler(true)
           perf.n = 0
@@ -21183,6 +24443,191 @@ script.on_event(defines.events.on_tick, function(e)
       end
     end
   end
+end
+
+
+
+-- /pp-bench: steps through every tab of both views at two time scales (plus the flow chart and
+-- the overview), and for each writes what Production Plus cost per tick on average (all of it,
+-- and split into list / graphs) and how long building the window took, to
+-- script-output/pp-bench.txt. Takes about three minutes; keep the window open.
+KIND.BENCH = { WARM = 60, MEASURE = 300, FILE = "pp-bench.txt" }
+-- Cases: every tab on every planet you've built on (the planet you're on also at one hour, plus
+-- the overview and flow chart), and the graph tabs at three zoom / stretch levels.
+-- /pp-bench words narrow it: tab names, planet names, "zoom" (only the zoom cases), "here" (this planet only).
+KIND.BENCH_ZOOMS = { { z = 4, x = 2 }, { z = 32, x = 6 }, { z = 512, x = 12 } }
+KIND.BENCH_ZTABS = { { "table", "items" }, { "columns", "items" }, { "table", "fluids" }, { "table", "power" },
+  { "table", "logistics" }, { "table", "pollution" } }
+function KIND.bench_list(player, only)
+  local kinds, planets, zoom_only, here_only = nil, nil, false, false
+  local known = {}
+  for _, view in ipairs({ "columns", "table" }) do for _, k in ipairs(TABS[view]) do known[k] = true end end
+  for w in pairs(only or {}) do
+    if w == "zoom" then zoom_only = true
+    elseif w == "here" then here_only = true
+    elseif known[w] then kinds = kinds or {}; kinds[w] = true
+    elseif game.surfaces[w] then planets = planets or {}; planets[w] = true end
+  end
+  local here = player.surface.name
+  local list = { here }
+  if not here_only then
+    for _, sf in pairs(game.surfaces) do
+      if sf.valid and sf.planet and sf.name ~= here then
+        local used = false
+        pcall(function() used = sf.count_entities_filtered { force = player.force, limit = 1 } > 0 end)
+        if used then list[#list + 1] = sf.name end
+      end
+    end
+  end
+  local out = {}
+  if not zoom_only then
+    for _, pn in ipairs(list) do
+      if not planets or planets[pn] then
+        for _, view in ipairs({ "columns", "table" }) do
+          for _, kind in ipairs(KIND.tabs(view, game.surfaces[pn])) do
+            if not kinds or kinds[kind] then
+              for _, sc in ipairs(pn == here and { "one_minute", "one_hour" } or { "one_minute" }) do
+                out[#out + 1] = { view = view, kind = kind, scale = sc, surface = pn }
+              end
+            end
+          end
+        end
+      end
+    end
+    if not kinds and (not planets or planets[here]) then
+      out[#out + 1] = { view = "columns", kind = "items", scale = "one_minute", surface = here, extra = "overview" }
+      out[#out + 1] = { view = "table", kind = "items", scale = "one_minute", surface = here, extra = "flow" }
+    end
+  end
+  if zoom_only or not (planets and not planets[here]) then
+    for _, vk in ipairs(KIND.BENCH_ZTABS) do
+      if not kinds or kinds[vk[2]] then
+        for _, lv in ipairs(KIND.BENCH_ZOOMS) do
+          out[#out + 1] = { view = vk[1], kind = vk[2], scale = "one_minute", surface = here, zoom = lv.z, xz = lv.x }
+        end
+      end
+    end
+  end
+  return out
+end
+function KIND.bench_write(b, line)
+  helpers.write_file(KIND.BENCH.FILE, line, true, b.pi)
+end
+function KIND.copy1(t)
+  if type(t) ~= "table" then return nil end
+  local o = {}
+  for k, v in pairs(t) do o[k] = v end
+  return o
+end
+function KIND.bench_start(player, only)
+  local st = get_state(player.index)
+  local b = { pi = player.index, list = KIND.bench_list(player, only), i = 0, phase = "next", t = game.tick,
+    keep = { view = st.view, kind = st.kind, scale = st.scale, surface = st.surface,
+      gzoom = KIND.copy1(st.gzoom), gxz = KIND.copy1(st.gxz) } }
+  storage.pp_bench = b
+  helpers.write_file(KIND.BENCH.FILE, { "", "Production Plus benchmark, tick ", game.tick, ", ", #b.list, " cases, average per tick over ",
+    KIND.BENCH.MEASURE, " ticks after ", KIND.BENCH.WARM, " to settle\n" }, false, player.index)
+  player.print { "production-plus.bench-start", #b.list }
+end
+function KIND.bench_step(e)
+  local b = storage.pp_bench
+  local player = game.get_player(b.pi)
+  if not (player and player.connected) then storage.pp_bench = nil return end
+  local st = get_state(b.pi)
+  if b.phase == "next" then
+    b.i = b.i + 1
+    local c = b.list[b.i]
+    if not c then
+      KIND.bench_write(b, { "", "done\n" })
+      -- back to what was open before
+      local k = b.keep or {}
+      st.view, st.kind, st.scale, st.surface, st.gzoom, st.gxz = k.view, k.kind, k.scale, k.surface, k.gzoom, k.gxz
+      KIND.ovw_close(player, st)
+      KIND.FC.close(player, st)
+      pcall(build_window, player)
+      player.print { "production-plus.bench-done", KIND.BENCH.FILE }
+      PERF[b.pi] = nil
+      GB.bg_prof.n = 0
+      storage.pp_bench = nil
+      return
+    end
+    st.view, st.kind, st.scale, st.surface = c.view, c.kind, c.scale, c.surface
+    st.gzoom, st.gxz = {}, {}
+    st.scales = type(st.scales) == "table" and st.scales or {}
+    st.scales[c.kind] = c.scale
+    KIND.ovw_close(player, st)
+    KIND.FC.close(player, st)
+    b.build = helpers.create_profiler()
+    pcall(build_window, player)
+    b.build.stop()
+    if c.zoom then
+      -- every graph zoomed and stretched, then built again so they draw that way
+      for _, g in pairs(KIND.all_graphs(st)) do
+        if g.zkey and not KIND.NO_ZOOM[g.panel or ""] then st.gzoom[g.zkey] = c.zoom end
+        if g.xkey then st.gxz[g.xkey] = c.xz end
+      end
+      pcall(build_window, player)
+    end
+    if c.extra == "overview" then
+      for zk in pairs(st.gz_px or {}) do pcall(KIND.ovw_open, player, st, zk) break end
+    elseif c.extra == "flow" then
+      pcall(KIND.FC.open, player, st, "iron-plate|normal")
+    end
+    b.phase, b.t = "warm", game.tick
+  elseif b.phase == "warm" then
+    if game.tick - b.t >= KIND.BENCH.WARM then
+      b.phase, b.t, b.n = "measure", game.tick, 0
+      b.total = helpers.create_profiler(true)
+      b.lsum, b.gsum = nil, nil
+      PERF[b.pi] = GB.perf_new()
+      -- the background / tab sections, counted fresh for this case
+      local bp = GB.bg_prof
+      for _, nm in ipairs(bp.order) do bp.secs[nm].tot, bp.secs[nm].calls = helpers.create_profiler(true), 0 end
+      bp.n = -100000   -- (no 10 s reports while the benchmark runs)
+    end
+  elseif b.phase == "measure" then
+    if b.n >= KIND.BENCH.MEASURE then
+      b.total.divide(b.n)
+      local c = b.list[b.i]
+      KIND.bench_write(b, { "", c.surface or "?", " / ", c.view, " / ", c.kind, " / ", c.scale, c.extra and (" / " .. c.extra) or "",
+        c.zoom and (" / zoom " .. c.zoom .. "x stretch " .. c.xz .. "x") or "",
+        "  |  whole P+ per tick: ", b.total, "  |  list: ", b.lsum or "-", "  |  graphs: ", b.gsum or "-", "  |  build: ", b.build, "\n" })
+      -- and every section that ran, total over the case
+      local bp = GB.bg_prof
+      for _, nm in ipairs(bp.order) do
+        local sec = bp.secs[nm]
+        if sec.calls > 0 then
+          KIND.bench_write(b, { "", "      ", nm, " x", sec.calls, ": ", sec.tot, "\n" })
+          sec.tot, sec.calls = helpers.create_profiler(true), 0
+        end
+      end
+      PERF[b.pi] = nil
+      b.phase = "next"
+    end
+  end
+end
+script.on_event(defines.events.on_tick, function(e)
+  local b = storage.pp_bench
+  if b and b.phase == "measure" and b.total then
+    b.total.restart()
+    KIND.on_tick_body(e)
+    b.total.stop()
+    b.n = b.n + 1
+  else
+    KIND.on_tick_body(e)
+  end
+  if storage.pp_bench then KIND.bench_step(e) end
+end)
+commands.add_command("pp-bench", { "production-plus.bench-help" }, function(cmd)
+  local player = cmd.player_index and game.get_player(cmd.player_index)
+  if not player then return end
+  if storage.pp_bench then storage.pp_bench = nil; PERF[player.index] = nil; player.print { "production-plus.bench-stopped" } return end
+  local only
+  if cmd.parameter and cmd.parameter ~= "" then
+    only = {}
+    for w in cmd.parameter:gmatch("[%w_]+") do only[w] = true end
+  end
+  KIND.bench_start(player, only)
 end)
 
 script.on_event(defines.events.on_player_selected_area, function(e) LG.bw_select(e, "line") end)
@@ -21332,13 +24777,33 @@ function LG.bw_gone(e)
 end
 function LG.bw_events()
   local belt_filter = {}
-  for t in pairs(LG.BELT_TYPES) do belt_filter[#belt_filter + 1] = { filter = "type", type = t } end
+  local have = {}
+  for t in pairs(LG.BELT_TYPES) do belt_filter[#belt_filter + 1] = { filter = "type", type = t }; have[t] = true end
   belt_filter[#belt_filter + 1] = { filter = "type", type = "simple-entity-with-force" }   -- balancer blocks
+  have["simple-entity-with-force"] = true
+  -- (and the heat map's heat parts)
+  local ok, info = pcall(GR.hm_info)
+  local types = ok and info and info.types or { ["heat-pipe"] = true, reactor = true, ["heat-interface"] = true, boiler = true }
+  do
+    for t in pairs(types) do
+      if not have[t] then belt_filter[#belt_filter + 1] = { filter = "type", type = t }; have[t] = true end
+    end
+  end
+  local function belt(ent) return ent and ent.valid and (LG.BELT_TYPES[ent.type] or ent.type == "simple-entity-with-force") end
+  local function gone(e)
+    GR.hm_changed(e.entity)
+    if belt(e.entity) then LG.bw_gone(e) end
+  end
+  local function built(e)
+    local ent = e.entity or e.created_entity
+    GR.hm_changed(ent)
+    if belt(ent) then LG.bw_built(e) end
+  end
   for _, ev in ipairs({ "on_player_mined_entity", "on_robot_mined_entity", "on_entity_died", "script_raised_destroy" }) do
-    if defines.events[ev] then script.on_event(defines.events[ev], LG.bw_gone, belt_filter) end
+    if defines.events[ev] then script.on_event(defines.events[ev], gone, belt_filter) end
   end
   for _, ev in ipairs({ "on_built_entity", "on_robot_built_entity", "script_raised_built", "script_raised_revive", "on_space_platform_built_entity" }) do
-    if defines.events[ev] then script.on_event(defines.events[ev], LG.bw_built, belt_filter) end
+    if defines.events[ev] then script.on_event(defines.events[ev], built, belt_filter) end
   end
   for _, ev in ipairs({ "on_player_rotated_entity", "on_player_flipped_entity" }) do
     if defines.events[ev] then script.on_event(defines.events[ev], function(e) LG.bchg_note(e.entity) end) end
@@ -21368,9 +24833,9 @@ end)
 -- changelog.txt at runtime, so the text lives in locale/en/whatsnew.cfg ([pp-new]).
 GB.WN = { NAME = "pp_whatsnew", W = 400,
   VERSIONS = {   -- newest first: the current version and the two before it
-    { v = "0.4.3", items = { "eurika", "crosshair" } },
-    { v = "0.4.2", items = { "centre" } },
-    { v = "0.4.1", items = { "wheel" } },
+    { v = "0.5.0", items = { "menu", "overlays", "crosshair", "flow", "overview", "clicks", "follow", "pins", "look", "gscale", "keys", "perf" } },
+    { v = "0.4.5", items = {}, fixes = 1 },
+    { v = "0.4.4", items = { "accmax", "modstate", "refresh" }, fixes = 1 },
   } }
 function GB.WN.current() return script.active_mods["production-plus"] or GB.WN.VERSIONS[1].v end
 function GB.WN.unseen(st) return st.wn_seen ~= GB.WN.current() end
@@ -21472,14 +24937,34 @@ on_click = function(e)
   local action = tags and tags.pp
   local player = game.get_player(e.player_index)
   local st = get_state(e.player_index)
-  if action == "gband" then
+  if action == "ovc" then
+    KIND.ovw_click(player, st, e, tags)
+    return
+  elseif action and action:sub(1, 3) == "fc_" then
+    KIND.FC.click(player, st, action, tags, e)
+    return
+  elseif action == "gov_close" then
+    KIND.ovw_close(player, st)
+    return
+  elseif action == "gband" then
+    if e.button == defines.mouse_button_type.middle then return end   -- middle click: the trace lock (pp-trace-lock), not a pin
+    st.gkeys_click = tags.zk
     local g
     for _, x in pairs(KIND.all_graphs(st)) do if x.xkey == tags.zk and x.xh then g = x end end
     local d = g and g.xh.lsi and g.descs[g.xh.lsi]
     local done = false
     if e.button == defines.mouse_button_type.right then
-      done = g and KIND.graph_unselect(st, g)
-    elseif d and d.key then
+      -- the line under the crosshair: its last pin (Shift: all its pins); off any line, the
+      -- graph's last pin (Shift: all)
+      local lk = d and d.key
+      if e.shift then
+        done = g and KIND.graph_unselect(st, g)   -- Shift: every pin on the graph
+      elseif lk then
+        done = g and KIND.unpin_last(st, g, lk)
+      else
+        done = g and (e.shift and KIND.graph_unselect(st, g) or KIND.unpin_last(st, g))
+      end
+    elseif d and d.key and e.button == defines.mouse_button_type.left then   -- pins: left click only
       done = KIND.graph_select(st, g, d.key, g.xh.q)
     end
     if done then

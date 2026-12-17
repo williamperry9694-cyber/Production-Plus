@@ -144,16 +144,26 @@ data:extend { { type = "custom-input", name = "pp-map-shift-click", key_sequence
 data:extend {
   { type = "custom-input", name = "pp-wheel-in", key_sequence = "mouse-wheel-up", consuming = "none" },
   { type = "custom-input", name = "pp-wheel-out", key_sequence = "mouse-wheel-down", consuming = "none" },
+  { type = "custom-input", name = "pp-trace-lock", key_sequence = "mouse-button-3", consuming = "none" },
 }
 
 -- graph keys: act on the graph under the mouse while the Production Plus window is open
 data:extend {
   { type = "custom-input", name = "pp-graph-up", key_sequence = "UP", consuming = "none", order = "g1" },
   { type = "custom-input", name = "pp-graph-down", key_sequence = "DOWN", consuming = "none", order = "g2" },
-  { type = "custom-input", name = "pp-graph-zoom-in", key_sequence = "EQUALS", alternative_key_sequence = "KP_PLUS", consuming = "none", order = "g3" },
-  { type = "custom-input", name = "pp-graph-zoom-out", key_sequence = "MINUS", alternative_key_sequence = "KP_MINUS", consuming = "none", order = "g4" },
 }
 data:extend {
   { type = "custom-input", name = "pp-wheel-pan-up", key_sequence = "SHIFT + mouse-wheel-up", consuming = "none", order = "g5" },
   { type = "custom-input", name = "pp-wheel-pan-down", key_sequence = "SHIFT + mouse-wheel-down", consuming = "none", order = "g6" },
+  { type = "custom-input", name = "pp-wheel-spread-in", key_sequence = "CONTROL + mouse-wheel-up", consuming = "none", order = "g7" },
+  { type = "custom-input", name = "pp-wheel-spread-out", key_sequence = "CONTROL + mouse-wheel-down", consuming = "none", order = "g8" },
+  { type = "custom-input", name = "pp-wheel-time-back", key_sequence = "ALT + mouse-wheel-up", consuming = "none", order = "g9" },
+  { type = "custom-input", name = "pp-wheel-time-fwd", key_sequence = "ALT + mouse-wheel-down", consuming = "none", order = "g9b" },
 }
+
+-- Power radius overlay: the game's own supply-area picture (blue, at the game's strength)
+data:extend { { type = "sprite", name = "pp-supply-area", filename = "__base__/graphics/entity/small-electric-pole/electric-pole-radius-visualization.png",
+  width = 12, height = 12, priority = "extra-high-no-scale", flags = { "no-crop" } } }
+-- the heat map's soft glow (white, tinted when drawn)
+data:extend { { type = "sprite", name = "pp-heat-glow", filename = "__production-plus__/graphics/heat-glow.png",
+  width = 128, height = 128, priority = "extra-high-no-scale", flags = { "no-crop" } } }

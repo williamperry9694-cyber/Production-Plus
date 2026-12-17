@@ -3,13 +3,20 @@
 # Production Plus
 *by Reiji_Kishigami*
 
-**Your production statistics, plus the number that actually matters: net.**
+**Your production statistics, plus the number that actually matters: net. And a whole toolkit around it.**
 
-Production Plus replaces the production window (same hotkey, same button) with a version that shows production, consumption **and net (produced minus consumed)** side by side. One glance tells you what you're short on and what's piling up. It's built to look and feel like vanilla, and to be light enough that you won't notice it running, even in a megabase.
+Production Plus replaces the production window (same hotkey, same button) with a version that shows production, consumption **and net (produced minus consumed)** side by side, so one glance tells you what you're short on and what's piling up. Around that it adds sortable tables, flow charts, zoomable graphs with a crosshair and pins, Power, Logistics, Spoilage, Agriculture, Pollution / Spores and Enemy tabs for every planet, an electric network window, and a column of map overlays beside the minimap. It's built to look and feel like vanilla, and to be light enough that you won't notice it running, even in a megabase.
 
 ![Overview](media/00-overview.gif)
 
 **[▶ Watch the 13-minute 0.3.0 demo (MP4)](media/demo.mp4)**
+
+**New in 0.5.0:**
+- **Map overlays, reworked:** one column beside the minimap with pages, a drawer for the active overlay's tools, greyed-out buttons that say why, and the same buttons in a box in the Production Plus window.
+- **Three new overlays:** **Power radius** (every pole's supply area, unpowered networks in orange), **Lightning rod radius** (every rod and collector's protection area as one merged shape) and a **Heat map** (a temperature glow under every heat pipe, heating tower, reactor and heat exchanger, scaled to 2000 °C or higher with mods). All three draw only around the view on charted chunks; Keep leaves them on outside the map.
+- **Graphs:** the crosshair stays on its line through crossings and catches peaks and valleys; middle click locks it on a line. Animated highlights, pins and zoom; pins that remember their moment (up to 10 a graph); zoom that follows a line; an overview window to drag around a graph's whole time scale.
+- **Flow chart:** Ctrl + click any item to see what it's made from, what uses it, and whether it's short, with the reason.
+- **Lighter:** the Power and Logistics tabs no longer freeze big bases, and background readings take turns.
 
 **New in 0.4.3:** graphs now work like the game's own: a **crosshair** follows the mouse with a dot that slides along the nearest line (highlighted, the others dimmed) and a tooltip with its value and how long ago; **click** a graph to select lines like items in the column, each with a **pinned dot** that follows the crosshair and then rests at a mark you step with + / −; the **mouse wheel zooms** toward the dot (Shift + wheel moves), and the game view holds still while the window is open. All of this on every graph, the Power tab and network window included.
 
