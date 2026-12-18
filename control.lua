@@ -307,9 +307,10 @@ script.on_event(defines.events.on_force_created, function(e)
   if s then pcall(function() e.force.set_surface_hidden(s, true) end) end
 end)
 
--- Each player/panel gets its own patch of the graph surface.
+-- Each player/panel gets its own patch of the graph surface, 40 tiles apart (a graph up to
+-- ~1,280 px tall; 10 let tall graphs in a big window show the one below them).
 local function graph_origin(player_index, slot)
-  return { x = 0, y = (player_index * 8 + slot) * 10 }
+  return { x = 0, y = (player_index * 8 + slot) * 40 }
 end
 
 
@@ -1847,6 +1848,7 @@ function KIND.g2d(g, gx, gy, pi)
   return W / 2 + (gx - W / 2) * r, gy and (H / 2 + (gy - H / 2) * r)
 end
 KIND.RED_ZONE = { r = 0.63, g = 0.12, b = 0.27, a = 0.7 }   -- where one paired line passes the other
+KIND.GREEN_ZONE = { r = 0.16, g = 0.5, b = 0.3, a = 0.6 }    -- the same, the other way round (only where asked)
 -- A red zone under the crosshair: what's happening there, how far over and for how long.
 function KIND.red_zone_text(g, q, tq)
   if not (g.brownout and not g.storms and g.gaps) then return nil end
@@ -4720,7 +4722,12 @@ function PW.draw_brownout(g, o, qh, surface, players, from_q)
     local l = g.gapx[q]
     if l then for _, ob in ipairs(l) do if ob.valid then ob.destroy() end end g.gapx[q] = nil end
     local p0, p1, d0, d1 = P[q - 1], P[q], D[q - 1], D[q]
-    if p0 and p1 and d0 and d1 and (d0 > p0 * B or d1 > p1 * B or (d0 > p0 and d1 > p1)) then
+    local flip = false
+    if g.green_fill and p0 and p1 and d0 and d1 and (d0 < p0 or d1 < p1) and not (d0 > p0 or d1 > p1) then
+      -- (green: the second line under the first) drawn as the same cut with the lines swapped
+      p0, p1, d0, d1, flip = d0, d1, p0, p1, true
+    end
+    if p0 and p1 and d0 and d1 and (d0 > p0 * B or d1 > p1 * B or (d0 > p0 and d1 > p1) or (flip and (d0 > p0 or d1 > p1))) then
       local xa, xb = world_x(g, o, q - 1), world_x(g, o, q)
       local first, extra = nil, {}
       for k = 1, S do
@@ -4739,7 +4746,7 @@ function PW.draw_brownout(g, o, qh, surface, players, from_q)
             x1, pb, db = x0 + (x1 - x0) * f, pa + (pb - pa) * f, pa + (pb - pa) * f
           end
           local obj = rendering.draw_polygon {
-            color = KIND.RED_ZONE,
+            color = flip and KIND.GREEN_ZONE or KIND.RED_ZONE,
             -- vertices are plain positions in 2.x (array[ScriptRenderTarget])
             vertices = { { x0, y(da) }, { x0, y(pa) }, { x1, y(db) }, { x1, y(pb) } },
             surface = surface, players = players }
@@ -8048,6 +8055,20 @@ function PL.bg(tick)
           budget = budget - 1
           pos[1], pos[2] = cx * 32 + 16, cy * 32 + 16
           local p = surface.get_pollution(pos) or 0
+          -- (0.5.1) when each chunk joined the cloud, and when chunks left it: the edge's speed
+          -- and where the edge was an hour ago come from these
+          local key = list[c.i - 1]
+          local age = c.age
+          if not age then age = {}; c.age = age; c.gone = {} end
+          if p > 0 then
+            if not age[key] then
+              age[key] = c.age_ready and tick or 0   -- (first pass: there already, age unknown)
+              c.gone[key] = nil
+            end
+          elseif age[key] then
+            c.gone[key] = { tick, age[key] }
+            age[key] = nil
+          end
           if p > 0 then
             c.n = c.n + 1
             budget = budget - PL.SPAWNER_COST
@@ -8060,6 +8081,9 @@ function PL.bg(tick)
         end
         if budget < PL.CHUNKS_PER_TICK - 1 and not GB.W.pollution then c.slow = true end
         if c.i > #list then
+          c.age_ready = true
+          -- chunks gone from the cloud more than 2 h ago are forgotten
+          if c.gone then for k, g in pairs(c.gone) do if tick - g[1] > 432000 then c.gone[k] = nil end end end
           c.cloud, c.inside, c.done_t = c.n, c.ins, tick
           c.last_slow, c.slow = c.slow, nil
           if not (c.sp_t and game.tick - c.sp_t < 18000) then c.sp_due = true end
@@ -8149,6 +8173,13 @@ function PL.read_hist(st, stats, desc, b, n)
     end
     b.first = nil
     for m = lo, n do if b.data[m] then b.first = m break end end
+    if desc.ref then
+      -- the reference: what it was at the start of the shown time, held level
+      local was
+      for m = n - SAMPLES, n do if b.data[m] then was = b.data[m][1] break end end
+      if not was and b.first then was = b.data[b.first][1] end
+      if was then for m in pairs(b.data) do b.data[m] = { was, was } end end
+    end
     return
   end
   -- on surface: recorded where we have it, estimated before that
@@ -10592,6 +10623,8 @@ end
 
 function GR.finish(player, st)
   if not st then return end
+  if st.pc_map then GR.pc_finish(player, st) end
+  st.pc_focus = nil
   GR.clear(st)
   st.gr_map = nil
   if player then EV.panel_close(player, st) end
@@ -10619,6 +10652,8 @@ function GR.start(player, st, s)
   storage.gr_players[player.index] = true
   GR.pick(player, st, 1, s.ov and true or "fit")   -- overlay panel: no focusing, just the overlay
   GR.panel_build(player, st)
+  -- (0.5.1) the pollution overlay brings its cloud layer
+  if s.ov == "pollution" and not st.pc_off then GR.pc_open(player, st) end
 end
 
 function GR.bounds(g)
@@ -10635,6 +10670,7 @@ function GR.draw(player, st)
   if not surface then return end
   local out = {}
   st.gr_draw = out
+  if m.ov == "pollution" and st.pc_nosrc then return end
   local n = #m.groups
   for i, g in ipairs(m.groups) do
     local sel = i == m.cur
@@ -10681,7 +10717,7 @@ function GR.draw(player, st)
             or m.raft and { g.idle and "production-plus.gr-raft-label-radar" or "production-plus.gr-raft-label", i, n, g.count, short(g.spores or 0) }
             or m.kind == "base" and { "production-plus.gr-base-label", i, n, g.count, g.inside }
             or m.kind == "point" and { "production-plus.pt-spawner-label", i, n }
-            or m.ov == "pollution" and g.pm and { "production-plus.gr-pol-label", g.label or m.label, i, n, g.count or 0, fmt_amount(g.pm) }
+            or m.ov == "pollution" and g.pm and GR.pc_tag(m, g, i, n)
             or { "production-plus.net-cluster-label", g.label or m.label, i, n, g.count or 0 }
           out[#out + 1] = rendering.draw_text { text = text, color = color, target = { g.x1 and (x1 - 1) or (g.x - (g.r or 8)), g.y1 and (y1 - 4) or (g.y - (g.r or 8) - 3) },
             scale = sel and 3 or 2, surface = surface, players = { player }, render_mode = mode, scale_with_zoom = true,
@@ -10985,7 +11021,7 @@ function GR.ov_build(player)
   local winbox = st.om_box and st.om_box.valid
   if winbox then
     local act0 = GR.ov_active(st)
-    if act0 == "traffic" or act0 == "producers" or act0 == "consumers" or act0 == "radius" or act0 == "rods" or act0 == "heat" then
+    if act0 == "traffic" or act0 == "producers" or act0 == "consumers" or act0 == "radius" or act0 == "rods" or act0 == "heat" or act0 == "pollution" then
       local wing = player.gui.screen.add { type = "frame", name = GR.OV.WING_NAME, direction = "vertical",
         tags = { k = act0, mode = mode } }
       wing.style.padding = 2
@@ -10997,6 +11033,7 @@ function GR.ov_build(player)
       elseif act0 == "heat" then
         local fl = wing.add { type = "flow", direction = "horizontal" }
         GR.hm_opts(fl, st, "vertical", true)
+      elseif act0 == "pollution" then GR.pc_opts(wing, st, "horizontal", true, player)
       else GR.ov_pmin(wing, player, act0, true) end
     end
   end
@@ -11062,15 +11099,16 @@ function GR.ov_build(player)
     box.style.horizontal_spacing = 4
     local act0 = GR.ov_active(st)
     local top0 = GR.ov_has_collapse(player) and 20 or 0
-    if not winbox and (act0 == "traffic" or act0 == "producers" or act0 == "consumers" or act0 == "radius" or act0 == "rods" or act0 == "heat") then
+    if not winbox and (act0 == "traffic" or act0 == "producers" or act0 == "consumers" or act0 == "radius" or act0 == "rods" or act0 == "heat" or act0 == "pollution") then
       local dr = box.add { type = "flow", direction = "vertical" }
       dr.style.top_margin = top0
       if act0 == "traffic" then GR.ov_opts(dr, st, "vertical", player)
       elseif act0 == "radius" then GR.pr_opts(dr, st, "vertical")
       elseif act0 == "rods" then GR.lr_opts(dr, st, "vertical")
       elseif act0 == "heat" then GR.hm_opts(dr, st, "vertical")
+      elseif act0 == "pollution" then GR.pc_opts(dr, st, "vertical", false, player)
       else GR.ov_pmin(dr, player, act0, true) end
-      st.ov_drawer_w = (act0 == "heat" and GR.HM.LEGEND_W or (act0 == "traffic" or act0 == "radius" or act0 == "rods") and GR.OV.BTN or GR.OV.PMIN_W) + 4
+      st.ov_drawer_w = (act0 == "pollution" and GR.PC.DRAWER_W or act0 == "heat" and GR.HM.LEGEND_W or (act0 == "traffic" or act0 == "radius" or act0 == "rods") and GR.OV.BTN or GR.OV.PMIN_W) + 4
     else
       st.ov_drawer_w = 0
     end
@@ -11258,7 +11296,7 @@ function GR.om_box_fill(player, st)
   end
 end
 -- the overlays that have tools (and so a drawer)
-GR.OM.TOOLS = { traffic = true, producers = true, consumers = true, radius = true, rods = true, heat = true }
+GR.OM.TOOLS = { traffic = true, producers = true, consumers = true, radius = true, rods = true, heat = true, pollution = true }
 -- a click anywhere: tuck the window's drawer away unless it was on the drawer or the bar
 function GR.om_any_click(e)
   local player = game.get_player(e.player_index)
@@ -12053,8 +12091,7 @@ function GR.lr_view(player, st)
   for i, c in ipairs(cand) do
     if i > L.MAX_BLOCKS then break end
     -- (only what the map has charted: one block = one map chunk)
-    local okc, ok = pcall(force.is_chunk_charted, force, surface, { c[1], c[2] })
-    if not okc then ok = true end
+    local ok = GR.charted(force, surface, c[1], c[2])
     if ok then
       want["u" .. c[1] .. "," .. c[2] .. ":" .. m.h] = { u = true, c[1], c[2] }
     end
@@ -12486,8 +12523,7 @@ function GR.hm_view(player, st)
   local want = {}
   for i, c in ipairs(cand) do
     if i > H.MAX_BLOCKS then break end
-    local okc, ok = pcall(force.is_chunk_charted, force, surface, { c[1], c[2] })
-    if not okc then ok = true end
+    local ok = GR.charted(force, surface, c[1], c[2])
     if ok then want["h" .. c[1] .. "," .. c[2]] = c end
   end
   for k, l in pairs(m.drawn) do
@@ -12634,6 +12670,885 @@ function GR.hm_tick(tick)
 end
 
 -- Pollution: every polluting building type's clusters at once.
+-- Pollution cloud (0.5.1): a layer of the Pollution overlay beside its source groups.
+--   * glow: a soft patch per chunk in five zone colours by how much pollution it holds (the
+--     seams blend; each zone keeps its colour), drawn under your buildings;
+--   * outline: the cloud's edge, smoothed, each stretch coloured by how fast it moves (from when
+--     each chunk joined the cloud, kept by the background cloud pass); dashed: the edge 1 h ago;
+--   * nests: rings by how fast they absorb (violet steps), a bar for the attack building up
+--     (amber: estimated from absorption since the last group set off; red: a group gathering,
+--     exact), nests ahead of the cloud dashed with a rough arrival time;
+--   * the source groups' share of the cloud and the way each pushes it (estimated from output
+--     and distance), a "who's pushing it" list, and picking one dims the rest.
+-- Only around the view, charted chunks only, a few chunks a tick; Keep leaves it on.
+GR.PC = {
+  C = 32, A = 0.34, GLOW = 1.7, BLOCKS = 10, RECOLOR = 150, NEST_EVERY = 120,
+  DRAWER_W = 300, SHARE_EVERY = 600, SHARE_STEP = 400, L = 3, H1 = 216000, MAX_BLOCKS = 900,
+  ZONES = { { 0, { 1, 0.925, 0.55 } }, { 150, { 1, 0.77, 0.27 } }, { 400, { 0.96, 0.55, 0.16 } },
+    { 800, { 0.88, 0.27, 0.16 } }, { 1300, { 0.63, 0.08, 0.16 } } },
+  SPEED = { { 0, 0.78, 1 }, { 0.47, 0.67, 1 }, { 0.92, 0.92, 0.96 }, { 0.55, 0.55, 0.55 }, { 0.35, 0.35, 0.35 } },
+  SPEED_T = { 18000, 72000, 216000 },   -- joined within 5 min = fast, 20 min = medium, 1 h = slow
+  RECEDE_T = 36000,                     -- a chunk lost within 10 min = receding
+  RING = { { 0.43, 0.27, 0.59 }, { 0.67, 0.35, 0.9 }, { 0.92, 0.31, 0.86 }, { 1, 0.8, 0.98 } },
+  RING_T = { 1, 4, 12 },                -- biters a minute: trickle / steady / heavy / swarming
+  N4 = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } },
+  GREY = { 0.6, 0.6, 0.6 },
+  DIRS = { "e", "se", "s", "sw", "w", "nw", "n", "ne" },
+}
+
+function GR.charted(force, surface, cx, cy)
+  local ok, v = pcall(function() return force.is_chunk_charted(surface, { cx, cy }) end)
+  return v or not ok
+end
+function GR.pc_cs(surface)
+  local c = storage.plc and storage.plc[surface.name]
+  return c and c.age and c or nil
+end
+function GR.pc_zone(p)
+  local Z = GR.PC.ZONES
+  local k = 1
+  for i = 2, #Z do if p >= Z[i][1] then k = i end end
+  return k
+end
+-- an edge chunk's speed class (1 fast … 4 held, 5 receding), or nil outside the cloud
+function GR.pc_class(c, cx, cy, now)
+  local P = GR.PC
+  local a = c.age[PL.pack(cx, cy)]
+  if not a then return nil end
+  for _, d in ipairs(P.N4) do
+    local g = c.gone[PL.pack(cx + d[1], cy + d[2])]
+    if g and now - g[1] < P.RECEDE_T then return 5 end
+  end
+  if a == 0 then return 4 end
+  local t = now - a
+  for i, lim in ipairs(P.SPEED_T) do if t < lim then return i end end
+  return 4
+end
+-- how fast an edge chunk moves out, chunks a minute (0 = not moving)
+function GR.pc_speed(c, cx, cy, now)
+  local cl = GR.pc_class(c, cx, cy, now)
+  if not cl or cl > 3 then return 0 end
+  local a = c.age[PL.pack(cx, cy)]
+  return 1 / math.max(1, (now - a) / 3600)
+end
+-- was the chunk in the cloud an hour ago?
+function GR.pc_in1h(c, k, now)
+  local a = c.age[k]
+  if a then return a <= now - GR.PC.H1 end
+  local g = c.gone[k]
+  return g and g[1] > now - GR.PC.H1 and g[2] <= now - GR.PC.H1 or false
+end
+
+function GR.pc_away(player, st)
+  if not (st and st.pc_map and st.pc_map.keep and player and player.valid) then return false end
+  return player.controller_type ~= defines.controllers.remote
+end
+function GR.pc_open(player, st)
+  if st.pc_map then GR.pc_finish(player, st) end
+  st.pc_map = { surface = player.surface.name, drawn = {}, queue = {}, edge = {}, nest = {}, keep = st.pc_keep_saved }
+  storage.pc_players = storage.pc_players or {}
+  storage.pc_players[player.index] = true
+  GR.pc_draw(player, st)
+end
+function GR.pc_kill(list)
+  for _, o in pairs(list or {}) do
+    if type(o) == "table" and o.o then o = o.o end
+    if o and o.valid then o.destroy() end
+  end
+end
+function GR.pc_clear(st)
+  local m = st.pc_map
+  if not m then return end
+  for _, it in pairs(m.drawn or {}) do if it.o and it.o.valid then it.o.destroy() end end
+  GR.pc_kill(m.edge)
+  GR.pc_kill(m.nest)
+  m.drawn, m.queue, m.edge, m.nest, m.win, m.rkey, m.esig = {}, {}, {}, {}, nil, nil, nil
+end
+function GR.pc_finish(player, st)
+  if not (st and st.pc_map) then return end
+  st.pc_keep_saved = st.pc_map.keep
+  GR.pc_clear(st)
+  st.pc_map = nil
+  if storage.pc_players and player then storage.pc_players[player.index] = nil end
+end
+function GR.pc_draw(player, st)
+  local m = st.pc_map
+  if not m then return end
+  GR.pc_clear(st)
+  m.surface = player.surface.name
+  m.rm = GR.lr_mode(player)
+  m.vt = nil
+  GR.pc_view(player, st)
+end
+
+-- the pollution groups (the Sources layer's boxes), with a middle and output
+function GR.pc_groups(st)
+  local g = st.gr_map
+  if not (g and g.ov == "pollution" and g.surface == (st.pc_map and st.pc_map.surface)) then return nil end
+  return g.groups
+end
+-- a chunk's colour: its zone, or with a group picked, that group's share in colour and the
+-- rest grey
+function GR.pc_color(st, cx, cy, p)
+  local P = GR.PC
+  local z = P.ZONES[GR.pc_zone(p)][2]
+  local f = 1
+  local foc = st.pc_focus
+  local gs = foc and GR.pc_groups(st)
+  if gs and gs[foc] then
+    local x, y = cx * 32 + 16, cy * 32 + 16
+    local tot, mine = 0, 0
+    for i, g in ipairs(gs) do
+      local gx, gy = (g.x1 + g.x2) / 2, (g.y1 + g.y2) / 2
+      local d = math.sqrt((x - gx) ^ 2 + (y - gy) ^ 2) / 32
+      local w = (g.pm or 1) * math.exp(-d / P.L)
+      tot = tot + w
+      if i == foc then mine = w end
+    end
+    f = tot > 0 and mine / tot or 0
+  end
+  local Gc = P.GREY
+  local r, g, b = Gc[1] + (z[1] - Gc[1]) * f, Gc[2] + (z[2] - Gc[2]) * f, Gc[3] + (z[3] - Gc[3]) * f
+  local a = P.A * (0.35 + 0.65 * f)
+  return { r * a, g * a, b * a, a }
+end
+
+-- which chunks to have drawn: the view plus one chunk all round, charted only
+function GR.pc_view(player, st)
+  local m = st.pc_map
+  if not m then return end
+  local P = GR.PC
+  local C = P.C
+  local x0, y0, x1, y1 = GR.pr_view(player)
+  local w = m.win
+  local fresh = not (w and x0 >= w.ix0 and y0 >= w.iy0 and x1 <= w.ix1 and y1 <= w.iy1)
+  if not fresh and game.tick - (m.vt or 0) < 300 then return end
+  m.vt = game.tick
+  if fresh then
+    w = { x0 = x0 - C, y0 = y0 - C, x1 = x1 + C, y1 = y1 + C, ix0 = x0 - C / 2, iy0 = y0 - C / 2, ix1 = x1 + C / 2, iy1 = y1 + C / 2,
+      cx0 = math.floor((x0 - C) / C), cy0 = math.floor((y0 - C) / C), cx1 = math.floor((x1 + C) / C), cy1 = math.floor((y1 + C) / C) }
+    m.win = w
+    m.esig = nil
+  end
+  local surface = game.surfaces[m.surface]
+  local c = surface and GR.pc_cs(surface)
+  if not c then return end
+  local force = player.force
+  local cxm, cym = (x0 + x1) / 2, (y0 + y1) / 2
+  local want, n = {}, 0
+  for cx = w.cx0, w.cx1 do
+    for cy = w.cy0, w.cy1 do
+      local key = PL.pack(cx, cy)
+      if c.age[key] then
+        if GR.charted(force, surface, cx, cy) then
+          want[key] = { cx, cy, ((cx + 0.5) * C - cxm) ^ 2 + ((cy + 0.5) * C - cym) ^ 2 }
+          n = n + 1
+        end
+      end
+    end
+  end
+  for k, it in pairs(m.drawn) do
+    if not want[k] then
+      if it.o and it.o.valid then it.o.destroy() end
+      m.drawn[k] = nil
+    end
+  end
+  local q = {}
+  for k, v in pairs(want) do if not m.drawn[k] then q[#q + 1] = { k, v } end end
+  table.sort(q, function(a, b) return a[2][3] > b[2][3] end)
+  while #q > P.MAX_BLOCKS do table.remove(q, 1) end
+  m.queue = q
+end
+
+function GR.pc_glow(player, st, k, v)
+  local m = st.pc_map
+  local surface = game.surfaces[m.surface]
+  local P = GR.PC
+  local cx, cy = v[1], v[2]
+  local p = 0
+  pcall(function() p = surface.get_pollution({ cx * 32 + 16, cy * 32 + 16 }) end)
+  local sc = 32 * P.GLOW / 4
+  local o = rendering.draw_sprite { sprite = "pp-heat-glow", target = { cx * 32 + 16, cy * 32 + 16 }, x_scale = sc, y_scale = sc,
+    tint = GR.pc_color(st, cx, cy, p), surface = surface, players = { player }, render_layer = "radius-visualization",
+    render_mode = m.rm, visible = true }
+  m.drawn[k] = { o = o, cx = cx, cy = cy, z = GR.pc_zone(p) }
+end
+
+-- colours kept up to date (zone changes; a group picked or let go), a slice a tick
+function GR.pc_recolor(st, all)
+  local m = st.pc_map
+  local surface = game.surfaces[m.surface]
+  if not surface then return end
+  local n = 0
+  if m.rkey and not m.drawn[m.rkey] then m.rkey = nil end
+  local k, it = next(m.drawn, m.rkey)
+  while k and (all or n < GR.PC.RECOLOR) do
+    n = n + 1
+    local p = 0
+    pcall(function() p = surface.get_pollution({ it.cx * 32 + 16, it.cy * 32 + 16 }) end)
+    local z = GR.pc_zone(p)
+    if all or z ~= it.z then
+      it.z = z
+      local col = GR.pc_color(st, it.cx, it.cy, p)
+      if it.o.valid then pcall(function() it.o.color = col end) end
+    end
+    m.rkey = k
+    k, it = next(m.drawn, k)
+  end
+  if not k then m.rkey = nil end
+end
+
+-- The outline: the borders between cloud and clear chunks, joined into lines (the cloud on
+-- the left), corners rounded off twice, each stretch in the speed colour of its cloud chunk.
+-- Same for the cloud of an hour ago (dashed, light).
+function GR.pc_lines(inside, w)
+  local starts, list = {}, {}
+  local function add(ax, ay, bx, by, cx, cy)
+    local e = { ax, ay, bx, by, cx, cy }
+    list[#list + 1] = e
+    local k = ax .. "," .. ay
+    starts[k] = starts[k] or {}
+    table.insert(starts[k], e)
+  end
+  for cx = w.cx0, w.cx1 do
+    for cy = w.cy0, w.cy1 do
+      if inside(cx, cy) then
+        if not inside(cx, cy - 1) then add(cx, cy, cx + 1, cy, cx, cy) end
+        if not inside(cx + 1, cy) then add(cx + 1, cy, cx + 1, cy + 1, cx, cy) end
+        if not inside(cx, cy + 1) then add(cx + 1, cy + 1, cx, cy + 1, cx, cy) end
+        if not inside(cx - 1, cy) then add(cx, cy + 1, cx, cy, cx, cy) end
+      end
+    end
+  end
+  local ends = {}
+  for _, e in ipairs(list) do ends[e[3] .. "," .. e[4]] = true end
+  local used = {}
+  local lines = {}
+  local function take(e)
+    local pts, segs = { { e[1], e[2] } }, {}
+    local closed = false
+    while e and not used[e] do
+      used[e] = true
+      pts[#pts + 1] = { e[3], e[4] }
+      segs[#segs + 1] = { e[5], e[6] }
+      local nx = starts[e[3] .. "," .. e[4]]
+      local nxt
+      if nx then for _, f in ipairs(nx) do if not used[f] then nxt = f break end end end
+      if not nxt and pts[1][1] == e[3] and pts[1][2] == e[4] then closed = true end
+      e = nxt
+    end
+    lines[#lines + 1] = { pts = pts, segs = segs, closed = closed }
+  end
+  -- open lines first (they leave the shown area), then the loops
+  for _, e in ipairs(list) do if not used[e] and not ends[e[1] .. "," .. e[2]] then take(e) end end
+  for _, e in ipairs(list) do if not used[e] then take(e) end end
+  return lines
+end
+-- corners rounded (Chaikin, twice); each piece keeps the chunk it came from
+function GR.pc_round(ln)
+  local pts, segs, closed = ln.pts, ln.segs, ln.closed
+  for _ = 1, 2 do
+    local n = #segs
+    if n < 2 then break end
+    local np, ns = {}, {}
+    for i = 1, n do
+      local a, b = pts[i], pts[i + 1]
+      local q = { a[1] * 0.75 + b[1] * 0.25, a[2] * 0.75 + b[2] * 0.25 }
+      local r = { a[1] * 0.25 + b[1] * 0.75, a[2] * 0.25 + b[2] * 0.75 }
+      if not closed and i == 1 then q = a end
+      if not closed and i == n then r = b end
+      if #np > 0 then ns[#ns + 1] = segs[i] end   -- (the cut corner)
+      np[#np + 1] = q
+      ns[#ns + 1] = segs[i]
+      np[#np + 1] = r
+    end
+    if closed then np[#np + 1] = np[1]; ns[#ns + 1] = segs[1] end
+    pts, segs = np, ns
+  end
+  return pts, segs
+end
+function GR.pc_edges(player, st)
+  local m = st.pc_map
+  local w = m.win
+  local surface = game.surfaces[m.surface]
+  local c = surface and GR.pc_cs(surface)
+  if not (w and c) then return end
+  local now = game.tick
+  local P = GR.PC
+  GR.pc_kill(m.edge)
+  m.edge = {}
+  local age = c.age
+  local focus = st.pc_focus and GR.pc_groups(st)
+  local function own(cx, cy)
+    -- with a group picked: does that group push this stretch?
+    if not focus then return true end
+    local x, y = cx * 32 + 16, cy * 32 + 16
+    local best, bi = -1, nil
+    for i, g in ipairs(focus) do
+      local d = math.sqrt((x - (g.x1 + g.x2) / 2) ^ 2 + (y - (g.y1 + g.y2) / 2) ^ 2) / 32
+      local v = (g.pm or 1) * math.exp(-d / P.L)
+      if v > best then best, bi = v, i end
+    end
+    return bi == st.pc_focus
+  end
+  local function draw(inside, styl)
+    for _, ln in ipairs(GR.pc_lines(inside, w)) do
+      local pts, segs = GR.pc_round(ln)
+      for i = 1, #segs do
+        local a, b = pts[i], pts[i + 1]
+        if a and b then
+          local col, width, dash
+          if styl == "old" then
+            col, width, dash = { 0.85, 0.85, 0.85, 0.7 }, 2, 1.6
+          else
+            local cl = GR.pc_class(c, segs[i][1], segs[i][2], now) or 4
+            local sc = P.SPEED[cl]
+            if own(segs[i][1], segs[i][2]) then col = { sc[1], sc[2], sc[3], 1 } else col = { 0.4, 0.4, 0.4, 0.6 } end
+            width = 4
+          end
+          m.edge[#m.edge + 1] = rendering.draw_line { color = col, width = width, from = { a[1] * 32, a[2] * 32 }, to = { b[1] * 32, b[2] * 32 },
+            dash_length = dash, gap_length = dash and 1.1 or nil, surface = surface, players = { player }, render_mode = m.rm }
+        end
+      end
+    end
+  end
+  draw(function(cx, cy) return age[PL.pack(cx, cy)] ~= nil end, "now")
+  if st.pc_old then draw(function(cx, cy) return GR.pc_in1h(c, PL.pack(cx, cy), now) end, "old") end
+end
+
+-- Nests around the view: absorption (ring colour), the attack building up (bar), arrival time.
+-- pollution a biter of this nest costs on average now: its units weighted by how often each
+-- spawns at the current evolution
+function GR.pc_unit_cost(sp, evo)
+  storage.pc_cost = storage.pc_cost or {}
+  local ck = sp.name .. "|" .. math.floor((evo or 0) * 20)
+  local v = storage.pc_cost[ck]
+  if v then return v end
+  v = 4
+  pcall(function()
+    local sum, wsum = 0, 0
+    for _, u in pairs(sp.prototype.result_units or {}) do
+      local up = prototypes.entity[u.unit or u[1]]
+      local cost
+      pcall(function()
+        local a = up.absorptions_to_join_attack
+        if type(a) == "table" then for _, x in pairs(a) do cost = x break end elseif type(a) == "number" then cost = a end
+      end)
+      -- spawn weight at this evolution (linear between the listed points)
+      local w = 0
+      local pts = u.spawn_points or u[2] or {}
+      local prev
+      for _, pnt in ipairs(pts) do
+        local e, sw = pnt.evolution_factor or pnt[1], pnt.weight or pnt.spawn_weight or pnt[2]
+        if e and sw then
+          if (evo or 0) >= e then w = sw
+          elseif prev then w = prev[2] + (sw - prev[2]) * ((evo or 0) - prev[1]) / math.max(1e-6, e - prev[1]) break
+          else break end
+          prev = { e, sw }
+        end
+      end
+      if cost and cost > 0 and w > 0 then sum, wsum = sum + cost * w, wsum + w end
+    end
+    if wsum > 0 then v = sum / wsum end
+  end)
+  storage.pc_cost[ck] = v
+  return v
+end
+function GR.pc_absorb(sp, p)
+  -- per minute: what the nest takes from its chunk (the prototype's absolute + share, per second)
+  local abs, prop = 20, 0.01
+  pcall(function()
+    local a = sp.prototype.absorptions_per_second
+    local x = a and (a.pollution or a.spores)
+    if not x then for _, y in pairs(a or {}) do x = y break end end
+    if x then abs, prop = x.absolute or abs, x.proportional or prop end
+  end)
+  return math.min(p, abs + prop * p) * 60
+end
+function GR.pc_nests(player, st)
+  local m = st.pc_map
+  local w = m.win
+  local surface = game.surfaces[m.surface]
+  local c = surface and GR.pc_cs(surface)
+  if not (w and c) then return end
+  local P = GR.PC
+  local now = game.tick
+  GR.pc_kill(m.nest)
+  m.nest = {}
+  local spawners = {}
+  pcall(function()
+    spawners = surface.find_entities_filtered { area = { { w.x0, w.y0 }, { w.x1, w.y1 } }, type = "unit-spawner" }
+  end)
+  -- the last group that set off near each nest (logged by the cloud history)
+  local attacks = storage.pla and storage.pla[surface.name] or {}
+  local typical = 0
+  for i = math.max(1, #attacks - 9), #attacks do typical = typical + (attacks[i].n or 0) end
+  typical = (#attacks > 0) and math.max(5, typical / math.min(10, #attacks)) or 10
+  local focus = st.pc_focus and GR.pc_groups(st)
+  local evo = 0
+  pcall(function() evo = game.forces.enemy.get_evolution_factor(surface) end)
+  local rows = {}
+  local players = { player }
+  local function out(o) m.nest[#m.nest + 1] = o end
+  for _, sp in ipairs(spawners) do
+    local pos = sp.position
+    local cx, cy = math.floor(pos.x / 32), math.floor(pos.y / 32)
+    local key = PL.pack(cx, cy)
+    if GR.charted(player.force, surface, cx, cy) then
+      if c.age[key] then
+        local p = 0
+        pcall(function() p = surface.get_pollution(pos) end)
+        local rate = GR.pc_absorb(sp, p)
+        local bpm = rate / GR.pc_unit_cost(sp, evo)
+        local k = 1
+        for i, t in ipairs(P.RING_T) do if bpm >= t then k = i + 1 end end
+        local lit = true
+        if focus then
+          local best, bi = -1, nil
+          for i, g in ipairs(focus) do
+            local d = math.sqrt((pos.x - (g.x1 + g.x2) / 2) ^ 2 + (pos.y - (g.y1 + g.y2) / 2) ^ 2) / 32
+            local v = (g.pm or 1) * math.exp(-d / P.L)
+            if v > best then best, bi = v, i end
+          end
+          lit = bi == st.pc_focus
+        end
+        local rc = P.RING[k]
+        local col = lit and { rc[1], rc[2], rc[3], 1 } or { 0.45, 0.4, 0.45, 0.5 }
+        out(rendering.draw_circle { color = col, radius = 4.5, width = 4, filled = false, target = sp, surface = surface,
+          players = players, render_mode = m.rm })
+        -- the attack building up: biters paid for since the last group set off nearby
+        local last = 0
+        for i = #attacks, math.max(1, #attacks - 30), -1 do
+          local a = attacks[i]
+          if (a.x - pos.x) ^ 2 + (a.y - pos.y) ^ 2 < 160 * 160 then last = a.t break end
+        end
+        -- (no attack logged near it: count from when the cloud reached it, at most 10 min)
+        local a0 = c.age[key]
+        local from = math.max(last, a0 > 0 and a0 or 0, now - 36000)
+        local mins = (now - from) / 3600
+        local fill = math.min(1, bpm * mins / typical)
+        local bx, by = pos.x - 4, pos.y + 5.5
+        out(rendering.draw_rectangle { color = { 0.05, 0.05, 0.05, 0.85 }, filled = true, left_top = { bx, by }, right_bottom = { bx + 8, by + 1 },
+          surface = surface, players = players, render_mode = m.rm })
+        if fill > 0.02 then
+          out(rendering.draw_rectangle { color = { 0.94, 0.67, 0.24, 1 }, filled = true, left_top = { bx + 0.1, by + 0.1 },
+            right_bottom = { bx + 0.1 + 7.8 * fill, by + 0.9 }, surface = surface, players = players, render_mode = m.rm })
+        end
+        rows[#rows + 1] = { x = pos.x, y = pos.y, bpm = bpm, rate = rate, fill = fill, k = k }
+      else
+        -- ahead of the cloud: the nearest edge within 4 chunks and how fast it's coming
+        local best
+        for r = 1, 4 do
+          for dx = -r, r do
+            for dy = -r, r do
+              if math.max(math.abs(dx), math.abs(dy)) == r and c.age[PL.pack(cx + dx, cy + dy)] then
+                local v = GR.pc_speed(c, cx + dx, cy + dy, now)
+                local eta = v > 0 and r / v or nil
+                if not best or (eta and (not best.eta or eta < best.eta)) then best = { r = r, eta = eta } end
+              end
+            end
+          end
+          if best then break end
+        end
+        if best then
+          for a = 0, 330, 30 do
+            out(rendering.draw_arc { color = { 0.92, 0.92, 0.92, 0.9 }, max_radius = 4.7, min_radius = 4.2,
+              start_angle = math.rad(a), angle = math.rad(15), target = sp, surface = surface, players = players, render_mode = m.rm })
+          end
+          out(rendering.draw_text { text = best.eta and { "production-plus.pc-eta", math.max(1, math.floor(best.eta + 0.5)) } or { "production-plus.pc-eta-still" },
+            color = { 0.92, 0.92, 0.92 }, target = { pos.x, pos.y + 5.5 }, alignment = "center", scale = 1.6, scale_with_zoom = true,
+            surface = surface, players = players, render_mode = m.rm })
+          rows[#rows + 1] = { x = pos.x, y = pos.y, ahead = true, eta = best.eta }
+        end
+      end
+    end
+  end
+  -- groups gathering for an attack (the game tells us these): red bar, exact
+  local us = storage.pc_ug
+  if us then
+    local ms
+    pcall(function() ms = game.map_settings.unit_group end)
+    local maxn = ms and ms.max_unit_group_size or 200
+    local tmax = ms and ms.max_group_gathering_time or 36000
+    for id, u in pairs(us) do
+      local g = u.g
+      local ok, valid = pcall(function() return g.valid end)
+      if not (ok and valid) then us[id] = nil
+      else
+        local okp, gp, n, gs = pcall(function() return g.position, #g.members, g.surface end)
+        if okp and gs == surface and gp.x >= w.x0 and gp.x <= w.x1 and gp.y >= w.y0 and gp.y <= w.y1 then
+          local fill = math.min(1, math.max(n / maxn * 4, (now - u.t) / tmax))
+          local bx, by = gp.x - 5, gp.y - 7
+          out(rendering.draw_rectangle { color = { 0.05, 0.05, 0.05, 0.85 }, filled = true, left_top = { bx, by }, right_bottom = { bx + 10, by + 1.2 },
+            surface = surface, players = players, render_mode = m.rm })
+          out(rendering.draw_rectangle { color = { 0.9, 0.24, 0.2, 1 }, filled = true, left_top = { bx + 0.1, by + 0.1 },
+            right_bottom = { bx + 0.1 + 9.8 * fill, by + 1.1 }, surface = surface, players = players, render_mode = m.rm })
+          out(rendering.draw_text { text = { "production-plus.pc-gathering", n, math.max(1, math.ceil((tmax - (now - u.t)) / 3600)) },
+            color = { 1, 0.6, 0.55 }, target = { gp.x, by - 2.2 }, alignment = "center", scale = 1.6, scale_with_zoom = true,
+            surface = surface, players = players, render_mode = m.rm })
+          rows[#rows + 1] = { x = gp.x, y = gp.y, gather = n, fill = fill }
+        end
+      end
+    end
+  end
+  m.rows = rows
+end
+function GR.pc_group_created(e)
+  local g = e.group
+  if not g then return end
+  local ok, id = pcall(function() return g.unique_id end)
+  storage.pc_ug = storage.pc_ug or {}
+  storage.pc_ug[ok and id or (#storage.pc_ug + 1)] = { g = g, t = game.tick }
+end
+function GR.pc_group_left(e)
+  local g = e.group
+  local ok, id = pcall(function() return g.unique_id end)
+  if ok and storage.pc_ug then storage.pc_ug[id] = nil end
+end
+
+-- The cloud as a whole, worked out a slice a tick (every chunk once each 10 s): size, growth
+-- in the last hour, reach each way from the factory, and each source group's share and the
+-- way it pushes the edge.
+function GR.pc_sum_step(player, st)
+  local m = st.pc_map
+  local surface = game.surfaces[m.surface]
+  local c = surface and GR.pc_cs(surface)
+  if not c then return end
+  local P = GR.PC
+  local job = m.sumjob
+  local now = game.tick
+  if not job then
+    if m.sum and now - m.sum.t < P.SHARE_EVERY then return end
+    local keys = {}
+    for k in pairs(c.age) do keys[#keys + 1] = k end
+    local gs = GR.pc_groups(st) or {}
+    local fx, fy, fw = 0, 0, 0
+    for _, g in ipairs(gs) do
+      local w = g.pm or 1
+      fx, fy, fw = fx + (g.x1 + g.x2) / 2 * w, fy + (g.y1 + g.y2) / 2 * w, fw + w
+    end
+    if fw == 0 then
+      for _, k in ipairs(keys) do local x, y = PL.unpack(k) fx, fy, fw = fx + x * 32 + 16, fy + y * 32 + 16, fw + 1 end
+    end
+    job = { keys = keys, i = 1, gs = gs, fx = fw > 0 and fx / fw or 0, fy = fw > 0 and fy / fw or 0,
+      share = {}, tot = 0, dirv = {}, gsp = {}, reach = { 0, 0, 0, 0 }, fast = {}, n = #keys, grew = 0 }
+    m.sumjob = job
+  end
+  local keys, gs = job.keys, job.gs
+  local stop = math.min(#keys, job.i + P.SHARE_STEP - 1)
+  for i = job.i, stop do
+    local k = keys[i]
+    local a = c.age[k]
+    if a then
+      local cx, cy = PL.unpack(k)
+      local x, y = cx * 32 + 16, cy * 32 + 16
+      if a > 0 and now - a < P.H1 then job.grew = job.grew + 1 end
+      -- reach each way (chunks from the factory's middle): E, S, W, N
+      local dx, dy = (x - job.fx) / 32, (y - job.fy) / 32
+      if math.abs(dx) >= math.abs(dy) then
+        if dx > 0 then job.reach[1] = math.max(job.reach[1], dx) else job.reach[3] = math.max(job.reach[3], -dx) end
+      else
+        if dy > 0 then job.reach[2] = math.max(job.reach[2], dy) else job.reach[4] = math.max(job.reach[4], -dy) end
+      end
+      local edge = false
+      for _, d in ipairs(P.N4) do if not c.age[PL.pack(cx + d[1], cy + d[2])] then edge = true break end end
+      local cl = edge and GR.pc_class(c, cx, cy, now)
+      local dir8 = math.floor(((math.deg(math.atan2 and math.atan2(dy, dx) or math.atan(dy, dx)) + 360 + 22.5) % 360) / 45) + 1
+      if cl == 1 then job.fast[dir8] = (job.fast[dir8] or 0) + 1 end
+      if #gs > 0 then
+        local p = 0
+        pcall(function() p = surface.get_pollution({ x, y }) end)
+        local tot, best, bi = 0, -1, nil
+        local ws = {}
+        for gi, g in ipairs(gs) do
+          local d = math.sqrt((x - (g.x1 + g.x2) / 2) ^ 2 + (y - (g.y1 + g.y2) / 2) ^ 2) / 32
+          local v = (g.pm or 1) * math.exp(-d / P.L)
+          ws[gi] = v
+          tot = tot + v
+          if v > best then best, bi = v, gi end
+        end
+        if tot > 0 then
+          for gi, v in ipairs(ws) do job.share[gi] = (job.share[gi] or 0) + p * v / tot end
+          job.tot = job.tot + p
+        end
+        if edge and bi then
+          local dv = job.dirv[bi] or { 0, 0, 0 }
+          dv[1], dv[2], dv[3] = dv[1] + dx, dv[2] + dy, dv[3] + 1
+          job.dirv[bi] = dv
+          if cl and (not job.gsp[bi] or cl < job.gsp[bi]) then job.gsp[bi] = cl end
+        end
+      end
+    end
+  end
+  job.i = stop + 1
+  if job.i > #keys then
+    local gone = 0
+    for _, g in pairs(c.gone) do if now - g[1] < P.H1 then gone = gone + 1 end end
+    local fastest, fn = nil, 0
+    for d, n in pairs(job.fast) do if n > fn then fastest, fn = d, n end end
+    local sum = { t = now, n = job.n, grew = job.grew - gone, reach = job.reach, fastest = fastest and P.DIRS[fastest],
+      fx = job.fx, fy = job.fy, groups = {} }
+    for gi, g in ipairs(gs) do
+      local dv = job.dirv[gi]
+      local dir
+      if dv and dv[3] > 0 then
+        local a = math.atan2 and math.atan2(dv[2], dv[1]) or math.atan(dv[2], dv[1])
+        dir = P.DIRS[math.floor(((math.deg(a) + 360 + 22.5) % 360) / 45) + 1]
+      end
+      sum.groups[gi] = { share = job.tot > 0 and (job.share[gi] or 0) / job.tot or 0, dir = dir, speed = job.gsp[gi] }
+    end
+    m.sum = sum
+    m.sumjob = nil
+    -- the group tags show their share: redraw them
+    if st.gr_map and st.gr_map.ov == "pollution" then
+      st.gr_map.pc_sum = sum
+      GR.draw(player, st)
+    end
+  end
+end
+
+-- a source group's tag: output, and (once measured) its share of the cloud and the way it pushes
+function GR.pc_tag(m, g, i, n)
+  local t = { "production-plus.gr-pol-label", g.label or m.label, i, n, g.count or 0, fmt_amount(g.pm) }
+  local s = m.pc_sum and m.pc_sum.groups and m.pc_sum.groups[i]
+  if not s then return t end
+  return { "", t, { "production-plus.pc-tag", math.floor(s.share * 100 + 0.5), s.dir and { "production-plus.pc-dir-" .. s.dir } or "—" } }
+end
+function GR.pc_tick(tick)
+  local pp = storage.pc_players
+  if not (pp and next(pp)) then return end
+  for index in pairs(pp) do
+    local player = game.get_player(index)
+    local st = player and get_state(index)
+    local m = st and st.pc_map
+    if not (m and player.connected) then
+      if st then GR.pc_clear(st); st.pc_map = nil end
+      pp[index] = nil
+    elseif player.controller_type ~= defines.controllers.remote and not m.keep then
+      -- out of map view without Keep: nothing drawn until the map's back
+      if not m.away then GR.pc_clear(st); m.away = true end
+    elseif m.surface ~= player.surface.name then
+      GR.pc_draw(player, st)
+    else
+      local P = GR.PC
+      if m.away then m.away = nil; m.vt = nil end
+      if (tick + index) % 15 == 0 then GR.pc_view(player, st) end
+      local q = m.queue
+      for _ = 1, P.BLOCKS do
+        local e = q and table.remove(q)
+        if not e then break end
+        GR.pc_glow(player, st, e[1], e[2])
+      end
+      if m.refocus then m.refocus = nil; GR.pc_recolor(st, true) else GR.pc_recolor(st) end
+      local surface = game.surfaces[m.surface]
+      local c = surface and GR.pc_cs(surface)
+      if c and m.win then
+        -- the outline: again when the cloud's chunks change or every 2 s
+        local sig = (c.done_t or 0) .. "|" .. tostring(st.pc_old) .. "|" .. tostring(st.pc_focus) .. "|" .. m.win.cx0 .. "," .. m.win.cy0
+        if sig ~= m.esig then
+          m.esig = sig
+          GR.pc_edges(player, st)
+        end
+        if (tick + index) % P.NEST_EVERY == 7 or m.renest then m.renest = nil; GR.pc_nests(player, st) end
+      end
+      GR.pc_sum_step(player, st)
+      local rm = GR.lr_mode(player)
+      if rm ~= m.rm then
+        m.rm = rm
+        for _, it in pairs(m.drawn) do if it.o.valid then pcall(function() it.o.render_mode = rm end) end end
+        m.esig = nil
+        m.renest = true
+      end
+      -- the drawer's summary, now and then
+      if (tick + index) % 120 == 3 then GR.pc_fill(player, st) end
+    end
+  end
+end
+
+-- The drawer. row = the short version under the window's bar.
+function GR.pc_dir_name(d) return d and { "production-plus.pc-dir-" .. d } or "—" end
+function GR.pc_summary(m)
+  local s = m and m.sum
+  if not s then return { "production-plus.pc-measuring" } end
+  local nxt
+  for _, r in ipairs(m.rows or {}) do if r.ahead and r.eta and (not nxt or r.eta < nxt) then nxt = r.eta end end
+  return { "production-plus.pc-summary", PT.int(s.n), (s.grew >= 0 and "+" or "") .. PT.int(s.grew), GR.pc_dir_name(s.fastest),
+    nxt and { "production-plus.pc-next-nest", math.max(1, math.floor(nxt + 0.5)) } or "" }
+end
+function GR.pc_opts(parent, st, dir, row, player)
+  local P = GR.PC
+  parent = parent.add { type = "frame", style = "inside_shallow_frame", direction = "vertical" }
+  parent.style.padding = row and { 4, 6, 4, 6 } or 6
+  if not row then parent.style.width = P.DRAWER_W end
+  local top = parent.add { type = "flow", direction = "horizontal" }
+  top.style.horizontal_spacing = 4
+  top.style.vertical_align = "center"
+  local function tbtn(tag, cap, on, tip)
+    local b = top.add { type = "button", caption = cap, tags = { pp = tag }, tooltip = tip, toggled = on }
+    b.style.height = 28
+    b.style.minimal_width = 0
+    b.style.padding = { 0, 8, 0, 8 }
+    return b
+  end
+  tbtn("pc_src", { "production-plus.pc-sources" }, not st.pc_nosrc, { "production-plus.pc-sources-tooltip" })
+  tbtn("pc_cloud", { "production-plus.pc-cloud" }, not st.pc_off, { "production-plus.pc-cloud-tooltip" })
+  local on = st.pc_map and st.pc_map.keep
+  local okk, kb = pcall(top.add, { type = "sprite-button", style = on and "yellow_slot_button" or "slot_button",
+    sprite = pick_sprite("utility/pin", "utility/track_button", "utility/questionmark"), tags = { pp = "pc_keep" },
+    tooltip = { "", { "production-plus.ov-pr_keep" }, "\n", { "production-plus.ov-pc_keep-tooltip" } } })
+  if okk then kb.style.size = 28 end
+  local m = st.pc_map
+  if row then
+    local l = top.add { type = "label", name = "pc_sum", caption = GR.pc_summary(m) }
+    l.style.font = "default-small"
+    l.style.font_color = CLR.LABEL
+    return
+  end
+  local o1 = parent.add { type = "checkbox", state = st.pc_old and true or false, tags = { pp = "pc_old" },
+    caption = { "production-plus.pc-old" }, tooltip = { "production-plus.pc-old-tooltip" } }
+  o1.style.top_margin = 4
+  local body = parent.add { type = "flow", name = "pc_body", direction = "vertical" }
+  body.style.width = P.DRAWER_W - 16
+  GR.pc_body(body, st, player)
+end
+function GR.pc_head(parent, cap, tip)
+  local l = parent.add { type = "label", caption = cap, tooltip = tip }
+  l.style.font = "default-bold"
+  l.style.font_color = { 1, 0.9, 0.75 }
+  l.style.top_margin = 6
+  return l
+end
+function GR.pc_body(body, st, player)
+  local P = GR.PC
+  local m = st.pc_map
+  if st.pc_off or not m then
+    local l = body.add { type = "label", caption = { "production-plus.pc-cloud-off" } }
+    l.style.font_color = CLR.LABEL
+    return
+  end
+  local s = m.sum
+  GR.pc_head(body, { "production-plus.pc-cloud-head" })
+  if not s then
+    body.add { type = "label", caption = { "production-plus.pc-measuring" } }.style.font_color = CLR.LABEL
+  else
+    body.add { type = "label", caption = { "production-plus.pc-size", PT.int(s.n), (s.grew >= 0 and "+" or "") .. PT.int(s.grew) } }
+    local r = s.reach
+    local l = body.add { type = "label", caption = { "production-plus.pc-reach", math.floor(r[1] + 0.5), math.floor(r[4] + 0.5), math.floor(r[2] + 0.5), math.floor(r[3] + 0.5) } }
+    l.style.font = "default-small"
+    l.style.font_color = CLR.LABEL
+    local f = body.add { type = "label", caption = s.fastest and { "production-plus.pc-fastest", GR.pc_dir_name(s.fastest) } or { "production-plus.pc-no-fast" } }
+    f.style.font_color = s.fastest and { 0.3, 0.85, 1 } or CLR.LABEL
+  end
+  -- keys: zones, edge speed, nests
+  local function key(rgb, txt, tip)
+    local fl = body.add { type = "flow", direction = "horizontal" }
+    fl.style.horizontal_spacing = 4
+    local c = string.format("%d,%d,%d", math.floor(rgb[1] * 255), math.floor(rgb[2] * 255), math.floor(rgb[3] * 255))
+    local l = fl.add { type = "label", caption = { "", "[color=" .. c .. "]■[/color] ", txt }, tooltip = tip }
+    l.style.font = "default-small"
+    return fl
+  end
+  GR.pc_head(body, { "production-plus.pc-zones-head" }, { "production-plus.pc-zones-tooltip" })
+  local zt = body.add { type = "table", column_count = 3 }
+  zt.style.horizontal_spacing = 10
+  for i, z in ipairs(P.ZONES) do
+    local c = string.format("%d,%d,%d", math.floor(z[2][1] * 255), math.floor(z[2][2] * 255), math.floor(z[2][3] * 255))
+    local l = zt.add { type = "label", caption = { "", "[color=" .. c .. "]■[/color] ", i == 1 and { "production-plus.pc-zone-edge" } or (short(z[1]) .. "+") } }
+    l.style.font = "default-small"
+  end
+  GR.pc_head(body, { "production-plus.pc-speed-head" }, { "production-plus.pc-speed-tooltip" })
+  local stt = body.add { type = "table", column_count = 3 }
+  stt.style.horizontal_spacing = 10
+  for i, cl in ipairs(P.SPEED) do
+    local c = string.format("%d,%d,%d", math.floor(cl[1] * 255), math.floor(cl[2] * 255), math.floor(cl[3] * 255))
+    local l = stt.add { type = "label", caption = { "", "[color=" .. c .. "]━[/color] ", { "production-plus.pc-speed-" .. i } } }
+    l.style.font = "default-small"
+  end
+  -- nests in view, busiest first
+  GR.pc_head(body, { "production-plus.pc-nests-head" }, { "production-plus.pc-nests-tooltip" })
+  local rows = {}
+  for _, r in ipairs(m.rows or {}) do rows[#rows + 1] = r end
+  table.sort(rows, function(a, b)
+    local fa = a.gather and 2 + a.fill or (a.fill or 0) + (a.bpm or 0) / 1000
+    local fb = b.gather and 2 + b.fill or (b.fill or 0) + (b.bpm or 0) / 1000
+    return fa > fb
+  end)
+  if #rows == 0 then
+    body.add { type = "label", caption = { "production-plus.pc-nests-none" } }.style.font_color = CLR.LABEL
+  end
+  for i = 1, math.min(5, #rows) do
+    local r = rows[i]
+    local fl = body.add { type = "flow", direction = "horizontal" }
+    fl.style.vertical_align = "center"
+    fl.style.horizontal_spacing = 6
+    local txt, colr
+    if r.gather then
+      txt, colr = { "production-plus.pc-row-gather", r.gather }, { 1, 0.45, 0.4 }
+    elseif r.ahead then
+      txt, colr = r.eta and { "production-plus.pc-row-ahead", math.max(1, math.floor(r.eta + 0.5)) } or { "production-plus.pc-row-still" }, { 0.85, 0.85, 0.85 }
+    else
+      local rc = P.RING[r.k or 1]
+      txt, colr = { "production-plus.pc-row-feed", fmt_amount(r.rate or 0), string.format("%.1f", r.bpm or 0) }, { rc[1], rc[2], rc[3] }
+    end
+    local l = fl.add { type = "label", caption = txt }
+    l.style.font = "default-small"
+    l.style.font_color = colr
+    l.style.width = P.DRAWER_W - 120
+    if not r.ahead then
+      local pb = fl.add { type = "progressbar", value = r.fill or 0 }
+      pb.style.width = 50
+      pcall(function() pb.style.color = r.gather and { 0.9, 0.24, 0.2 } or { 0.94, 0.67, 0.24 } end)
+    end
+    local go = fl.add { type = "sprite-button", style = "mini_button", sprite = pick_sprite("utility/map", "utility/center", "utility/questionmark"),
+      tags = { pp = "pc_go", x = r.x, y = r.y }, tooltip = { "production-plus.pc-go" } }
+    go.style.size = 20
+  end
+  -- who's pushing it
+  local gs = GR.pc_groups(st)
+  if gs and s and s.groups then
+    GR.pc_head(body, { "production-plus.pc-push-head" }, { "production-plus.pc-push-tooltip" })
+    local order = {}
+    for i in ipairs(gs) do if s.groups[i] then order[#order + 1] = i end end
+    table.sort(order, function(a, b) return s.groups[a].share > s.groups[b].share end)
+    for n = 1, math.min(5, #order) do
+      local i = order[n]
+      local g, gsum = gs[i], s.groups[i]
+      local on = st.pc_focus == i
+      local b = body.add { type = "button", tags = { pp = "pc_focus", i = i }, toggled = on,
+        caption = { "production-plus.pc-push-row", g.label or "?", fmt_amount(g.pm or 0), math.floor(gsum.share * 100 + 0.5),
+          gsum.dir and { "production-plus.pc-dir-" .. gsum.dir } or "—", gsum.speed and { "production-plus.pc-speed-" .. gsum.speed } or "" },
+        tooltip = { "production-plus.pc-push-row-tooltip" } }
+      b.style.horizontally_stretchable = true
+      b.style.height = 26
+      b.style.font = "default-small"
+      b.style.horizontal_align = "left"
+    end
+  end
+end
+-- the drawer's numbers refreshed in place
+function GR.pc_fill(player, st)
+  local scr = player.gui.screen
+  for _, nm in ipairs({ GR.OV.NAME, GR.OV.WING_NAME }) do
+    local root = scr[nm]
+    if root and root.valid then
+      local function find(el, name)
+        if el.name == name then return el end
+        for _, ch in pairs(el.children) do
+          local f = find(ch, name)
+          if f then return f end
+        end
+      end
+      local body = find(root, "pc_body")
+      if body then
+        body.clear()
+        GR.pc_body(body, st, player)
+      end
+      local sl = find(root, "pc_sum")
+      if sl then sl.caption = GR.pc_summary(st.pc_map) end
+    end
+  end
+end
+
 function GR.ov_pollution_groups(data, surface)
   local groups = {}
   -- pollution per minute: the building type's emissions over the last minute (the game's own
@@ -19767,11 +20682,18 @@ function GB.so_descs(st, sname)
   end
   if g2 then
     g2.signed = false
+    -- the dashed line is what it was at the start of the shown time; red where the cloud is
+    -- bigger than that, green where it's smaller
+    g2.brownout, g2.green_fill = true, true
+    g2.red_txt = "xh-red-cloud"
     g2.descs = {
+      { custom = true, ph = true, pl = true, raw = true, what = "cloud", ref = true, surface = sname, bkey = "ph|cloudref|" .. sname,
+        key = "ph-cloud-was", field = 1, color = { r = 0.75, g = 0.75, b = 0.78 }, dash = true, sprite = cloud,
+        label = { "production-plus.xh-cloud-was" } },
       { custom = true, ph = true, pl = true, raw = true, what = "cloud", surface = sname, bkey = "ph|cloud|" .. sname, key = "ph-cloud", field = 1,
         color = { r = 0.55, g = 0.5, b = 0.9 }, sprite = cloud },
     }
-    g2.sig, g2.dirty = "so2|" .. sname, true
+    g2.sig, g2.dirty = "so2r|" .. sname, true
   end
 end
 
@@ -22333,6 +23255,31 @@ GR.on_click0 = function(e)
       GR.ov_click(player, st, k)
       GR.om_box_fill(player, st)
     end
+  elseif action == "pc_keep" then
+    if st.pc_map then st.pc_map.keep = not st.pc_map.keep or nil; st.pc_keep_saved = st.pc_map.keep end
+    GR.ov_refresh(player)
+    GR.om_box_fill(player, st)
+  elseif action == "pc_src" then
+    st.pc_nosrc = not st.pc_nosrc or nil
+    if st.gr_map then GR.draw(player, st) end
+    GR.ov_refresh(player)
+    GR.om_box_fill(player, st)
+  elseif action == "pc_cloud" then
+    st.pc_off = not st.pc_off or nil
+    if st.pc_off then GR.pc_finish(player, st)
+    elseif st.gr_map and st.gr_map.ov == "pollution" then GR.pc_open(player, st) end
+    GR.ov_refresh(player)
+    GR.om_box_fill(player, st)
+  elseif action == "pc_old" then
+    st.pc_old = not st.pc_old or nil
+    if st.pc_map then st.pc_map.esig = nil end
+  elseif action == "pc_focus" then
+    st.pc_focus = st.pc_focus ~= tags.i and tags.i or nil
+    if st.pc_map then st.pc_map.refocus, st.pc_map.esig, st.pc_map.renest = true, nil, true end
+    if st.pc_focus and st.gr_map and st.gr_map.groups[st.pc_focus] then GR.pick(player, st, st.pc_focus, true) end
+    GR.pc_fill(player, st)
+  elseif action == "pc_go" then
+    LG.go(player, tags.x, tags.y, st.pc_map and st.pc_map.surface)
   elseif action == "hm_keep" then
     if st.hm_map then st.hm_map.keep = not st.hm_map.keep or nil end
     GR.ov_refresh(player)
@@ -24427,6 +25374,7 @@ function KIND.on_tick_body(e)
     GR.pr_tick(e.tick)
     GR.lr_tick(e.tick)
     GR.hm_tick(e.tick)
+    GR.pc_tick(e.tick)
     GR.ov_step()
     LG.tick(e.tick)
     GR.close_step()
@@ -24884,7 +25832,8 @@ LG.bw_events()
 script.on_event(defines.events.on_player_alt_selected_area, function(e) LG.bw_select(e, "point") end)
 script.on_event(defines.events.on_player_reverse_selected_area, function(e) LG.bw_select(e, "unmark") end)
 script.on_event(defines.events.on_player_alt_reverse_selected_area, function(e) LG.bw_select(e, "unmark") end)
-script.on_event(defines.events.on_unit_group_finished_gathering, function(e) PL.group_set_off(e) end)
+script.on_event(defines.events.on_unit_group_finished_gathering, function(e) PL.group_set_off(e); GR.pc_group_left(e) end)
+script.on_event(defines.events.on_unit_group_created, function(e) GR.pc_group_created(e) end)
 if defines.events.on_tower_mined_plant then
   script.on_event(defines.events.on_tower_mined_plant, function(e) GB.on_harvest(e) end)
 end
@@ -24904,9 +25853,9 @@ end)
 -- changelog.txt at runtime, so the text lives in locale/en/whatsnew.cfg ([pp-new]).
 GB.WN = { NAME = "pp_whatsnew", W = 400,
   VERSIONS = {   -- newest first: the current version and the two before it
+    { v = "0.5.1", items = { "cloud", "push", "nests", "cloudref" }, fixes = 1 },
     { v = "0.5.0", items = { "menu", "overlays", "crosshair", "flow", "overview", "clicks", "follow", "pins", "look", "gscale", "keys", "perf" } },
     { v = "0.4.5", items = {}, fixes = 1 },
-    { v = "0.4.4", items = { "accmax", "modstate", "refresh" }, fixes = 1 },
   } }
 function GB.WN.current() return script.active_mods["production-plus"] or GB.WN.VERSIONS[1].v end
 function GB.WN.unseen(st) return st.wn_seen ~= GB.WN.current() end

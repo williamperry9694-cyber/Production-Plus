@@ -1,4 +1,16 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.5.1
+Date: 2026-12-18
+  Features:
+    - Pollution overlay: a Cloud layer beside the Sources. The cloud glows in five steps by how thick it is (soft-edged, drawn under buildings); its edge is smoothed and coloured by how fast each stretch moves (fast, medium, slow, held, receding), worked out from when each chunk joined or left the cloud. Optional dashed line where the edge was 1 h ago. Only around the view, only on charted chunks.
+    - Nests in view: inside the cloud a ring by how fast they absorb (violet steps) and an attack bar (amber: estimated from absorption since the last attack near it; red: a group gathering, exact). Nests just outside the cloud get a dashed ring and a rough arrival time.
+    - Source groups show their estimated share of the cloud and the direction they push it. The overlay drawer has the cloud summary (size, growth over the last hour, reach each way, fastest direction), the colour keys, the busiest nests with go-to buttons and a "Who's pushing it" list; clicking a group keeps its part in colour and greys the rest.
+    - The Pollution overlay now has a drawer like the other overlays (beside the minimap and in the window's overlay bar), with Sources / Cloud toggles and Keep.
+    - Cloud size graph (Pollution Table view): a dashed reference line at the size at the start of the shown time, green below it and red above it.
+  Bugfixes:
+    - Pollution Table view: graphs spilled into each other.
+    - Overlays: the "charted chunks only" check could let uncharted chunks through.
+---------------------------------------------------------------------------------------------------
 Version: 0.5.0
 Date: 2026-12-16
   Major Features:
